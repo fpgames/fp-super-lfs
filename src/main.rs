@@ -5,9 +5,11 @@ use git_lfs_oss::config::{env_opt, OssConfig, ServerConfig};
 use git_lfs_oss::lfs::{build_router, AppState};
 use git_lfs_oss::migrate::{run_migrate, MigrateOptions};
 use git_lfs_oss::oss::OssClient;
+use git_lfs_oss::rotate::RepoTokenRotator;
 use git_lfs_oss::ssh::{run_ssh_server, GitHubSshResolver, SshServerState};
 use git_lfs_oss::token::TokenSigner;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -154,7 +156,39 @@ async fn run_server(config: ServerConfig) -> Result<()> {
     let token_signer = TokenSigner::new(config.token_secret.as_deref());
     let auth = AuthService::new(config.auth.clone(), token_signer.clone())?;
     let ssh_cfg_opt = config.ssh.clone();
+    let auto_rotate_opt = config.auto_rotate.clone();
     let public_url_opt = config.public_url.clone();
+
+    // Seed persisted auto-rotated tokens BEFORE accepting any HTTP traffic
+    let rotator_opt = match auto_rotate_opt {
+        Some(rot_cfg) => {
+            let public_url = public_url_opt
+                .clone()
+                .context("LFS_PUBLIC_URL must be configured when AUTO_ROTATE_REPOS is enabled")?;
+            let mut bootstrap_tokens = BTreeMap::new();
+            for entry in &config.auth.repo_path_tokens {
+                if entry.allow_upload {
+                    bootstrap_tokens
+                        .entry(entry.repo_key.clone())
+                        .or_insert_with(|| entry.token.clone());
+                }
+            }
+            Some(Arc::new(RepoTokenRotator::new(
+                config.auth.github_api_base_url.clone(),
+                public_url,
+                rot_cfg,
+                bootstrap_tokens,
+                auth.clone(),
+            )?))
+        }
+        None => None,
+    };
+
+    let auto_rotate_count = config
+        .auto_rotate
+        .as_ref()
+        .map(|c| c.repos.len())
+        .unwrap_or(0);
 
     let state = AppState {
         config: Arc::new(config),
@@ -175,6 +209,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         download_check_exists = state.config.download_check_exists,
         ssh_enabled = ssh_cfg_opt.is_some(),
         repo_path_tokens = state.config.auth.repo_path_tokens.len(),
+        auto_rotate_repos = auto_rotate_count,
         allowed_orgs = ?state.config.auth.allowed_orgs,
         "git-lfs-oss server listening"
     );
@@ -184,6 +219,10 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
+
+    if let Some(rotator) = rotator_opt {
+        rotator.spawn_background_loop(shutdown_rx.clone());
+    }
 
     let mut http_rx = shutdown_rx.clone();
     let http_fut = async move {

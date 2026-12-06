@@ -62,6 +62,16 @@ pub struct SshConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct AutoRotateConfig {
+    /// Repositories `(owner, repo)` monitored for collaborator removals and auto-rotated.
+    pub repos: Vec<(String, String)>,
+    pub github_token: String,
+    pub state_path: PathBuf,
+    pub interval_secs: u64,
+    pub grace_secs: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
     pub public_url: Option<String>,
@@ -76,6 +86,7 @@ pub struct ServerConfig {
     pub max_object_size_bytes: u64,
     pub token_secret: Option<String>,
     pub ssh: Option<SshConfig>,
+    pub auto_rotate: Option<AutoRotateConfig>,
 }
 
 impl EndpointSpec {
@@ -292,6 +303,42 @@ impl ServerConfig {
             None => None,
         };
 
+        let auto_rotate = match env_opt("AUTO_ROTATE_REPOS") {
+            Some(raw_repos) => {
+                let repos = parse_owner_repo_list(&raw_repos)?;
+                if repos.is_empty() {
+                    None
+                } else {
+                    if public_url.is_none() {
+                        bail!("LFS_PUBLIC_URL is required when AUTO_ROTATE_REPOS is enabled (e.g. https://lfs.example.com)");
+                    }
+                    let github_token = env_opt("AUTO_ROTATE_GITHUB_TOKEN")
+                        .or_else(|| env_opt("GITHUB_SSH_RESOLVER_TOKEN"))
+                        .context("AUTO_ROTATE_GITHUB_TOKEN (or GITHUB_SSH_RESOLVER_TOKEN) is required when AUTO_ROTATE_REPOS is enabled")?;
+                    let state_path = PathBuf::from(
+                        env_opt("AUTO_ROTATE_STATE_PATH")
+                            .unwrap_or_else(|| "/data/path_token_rotation.json".to_string()),
+                    );
+                    let interval_secs: u64 = parse_env_or("AUTO_ROTATE_INTERVAL_SECS", 300)?;
+                    let grace_secs: u64 = parse_env_or("AUTO_ROTATE_GRACE_SECS", 120)?;
+                    if !(60..=86_400).contains(&interval_secs) {
+                        bail!("AUTO_ROTATE_INTERVAL_SECS must be between 60 and 86400");
+                    }
+                    if grace_secs > 3_600 {
+                        bail!("AUTO_ROTATE_GRACE_SECS must be between 0 and 3600");
+                    }
+                    Some(AutoRotateConfig {
+                        repos,
+                        github_token,
+                        state_path,
+                        interval_secs,
+                        grace_secs,
+                    })
+                }
+            }
+            None => None,
+        };
+
         Ok(Self {
             bind,
             public_url,
@@ -314,6 +361,7 @@ impl ServerConfig {
             max_object_size_bytes,
             token_secret,
             ssh,
+            auto_rotate,
         })
     }
 }
@@ -441,6 +489,32 @@ pub fn parse_repo_path_tokens(raw: &str) -> Result<Vec<RepoPathToken>> {
             token: token.to_string(),
             allow_upload,
         });
+    }
+    Ok(out)
+}
+
+pub fn parse_owner_repo_list(raw: &str) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (idx, item) in raw.split(',').enumerate() {
+        let entry = item.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((owner, repo)) = entry.split_once('/') else {
+            bail!(
+                "invalid AUTO_ROTATE_REPOS entry #{} ('{entry}'); expected 'owner/repo'",
+                idx + 1
+            );
+        };
+        let owner = owner.trim();
+        let repo = repo.trim().trim_end_matches(".git");
+        if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+            bail!(
+                "invalid AUTO_ROTATE_REPOS entry #{} ('{entry}'); expected 'owner/repo'",
+                idx + 1
+            );
+        }
+        out.push((owner.to_string(), repo.to_string()));
     }
     Ok(out)
 }

@@ -696,6 +696,7 @@ mod tests {
             max_object_size_bytes: 1024 * 1024,
             token_secret: None,
             ssh: None,
+            auto_rotate: None,
         };
         let signer = crate::token::TokenSigner::new(None);
         AppState {

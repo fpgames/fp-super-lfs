@@ -44,7 +44,8 @@
 | `src/config.rs` | 环境变量加载（HTTP / OSS / Auth / SSH）与启动期严格校验 |
 | `src/oss.rs` | 阿里云 OSS V4 (`OSS4-HMAC-SHA256`) 预签名算法与异步 `HEAD/PUT/GET/ListObjectsV2` 客户端 |
 | `src/token.rs` | SSH→HTTPS 短期 HMAC-SHA256 内部会话 Token (`lfs1.*`) 签发与常数时间验签 |
-| `src/auth.rs` | HTTP Basic/Bearer 提取、内部短期 Token 验签、白名单校验、GitHub API 权限校验与 `moka` 缓存 |
+| `src/auth.rs` | HTTP Basic/Bearer 提取、内部短期 Token 验签、白名单校验、GitHub API 权限校验、动态路径密钥表与 `moka` 缓存 |
+| `src/rotate.rs` | 私有库协作者移出检测、64 位随机路径密钥自动轮换、全分支 `.lfsconfig` 自动同步与 `/data` 原子状态持久化 |
 | `src/ssh.rs` | 纯 Rust `russh` `git-lfs-authenticate` 服务端、GitHub 组织 SSH 公钥同步、持久化 Host Key 与无密钥回退 HTTPS 逻辑 |
 | `src/lfs.rs` | Axum 路由（`/{owner}/{repo}/objects/batch`、`/verify`、`/healthz`）与 LFS 协议响应 |
 | `src/migrate.rs` | 本地对象目录扫描、SHA-256 校验、OSS 列举去重与流式高并发上传 |

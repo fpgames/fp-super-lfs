@@ -9,8 +9,9 @@ use moka::future::Cache;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tracing::{debug, warn};
 
@@ -26,6 +27,13 @@ pub struct RepoAccess {
     pub can_push: bool,
 }
 
+#[derive(Debug, Clone)]
+struct DynamicRepoTokens {
+    active_token: String,
+    /// Previous token kept temporarily during branch sync (`None` deadline) or grace period (`Some(deadline)`).
+    grace_token: Option<(String, Option<Instant>)>,
+}
+
 #[derive(Clone)]
 pub struct AuthService {
     config: Arc<AuthConfig>,
@@ -34,6 +42,9 @@ pub struct AuthService {
     /// Cache key: `<sha256(token)>:<owner>/<repo>` -> RepoAccess.
     /// Never stores raw tokens in memory keys.
     cache: Cache<String, RepoAccess>,
+    /// Auto-rotated repo path tokens keyed by lowercase `owner/repo`.
+    /// When a repo is present here, it supersedes static `REPO_PATH_TOKENS` from `.env`.
+    dynamic_path_tokens: Arc<RwLock<HashMap<String, DynamicRepoTokens>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,7 +84,31 @@ impl AuthService {
             http,
             token_signer,
             cache,
+            dynamic_path_tokens: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Register or rotate the live auto-managed path token for lowercase `repo_key` (`owner/repo`).
+    /// Once registered here, static bootstrap tokens from `REPO_PATH_TOKENS` are no longer accepted
+    /// for this repository unless explicitly kept in `grace_token`.
+    pub fn set_dynamic_path_token(
+        &self,
+        repo_key: &str,
+        active_token: String,
+        grace_token: Option<(String, Option<Instant>)>,
+    ) {
+        let key = repo_key.to_ascii_lowercase();
+        let mut guard = self
+            .dynamic_path_tokens
+            .write()
+            .expect("dynamic_path_tokens lock poisoned");
+        guard.insert(
+            key,
+            DynamicRepoTokens {
+                active_token,
+                grace_token,
+            },
+        );
     }
 
     /// Enforce org/repo allowlists before doing any upstream auth calls.
@@ -161,6 +196,34 @@ impl AuthService {
             owner.to_ascii_lowercase(),
             repo.to_ascii_lowercase()
         );
+
+        // Auto-rotated repositories check their live dynamic token exclusively so rotated
+        // bootstrap tokens from `.env` are truly revoked.
+        let dynamic_entry = {
+            let guard = self
+                .dynamic_path_tokens
+                .read()
+                .expect("dynamic_path_tokens lock poisoned");
+            guard.get(&repo_key).cloned()
+        };
+
+        if let Some(dyn_tok) = dynamic_entry {
+            let mut matched = constant_time_str_eq(&dyn_tok.active_token, path_token);
+            if let Some((grace_val, deadline)) = &dyn_tok.grace_token {
+                let not_expired = deadline.map(|d| Instant::now() < d).unwrap_or(true);
+                if not_expired && constant_time_str_eq(grace_val, path_token) {
+                    matched = true;
+                }
+            }
+            if matched {
+                debug!(owner, repo, op = ?op, "verified dynamic repo-scoped path token");
+                return Ok(());
+            }
+            return Err(AppError::Forbidden(
+                "invalid or revoked repository path token; run `git pull` to update .lfsconfig"
+                    .to_string(),
+            ));
+        }
 
         let mut matched_any = false;
         let mut matched_upload = false;
@@ -466,6 +529,48 @@ mod tests {
         assert!(svc
             .authorize_path_token(
                 "wrong_token_0123456789",
+                "my-org",
+                "private-a",
+                Operation::Download
+            )
+            .is_err());
+
+        // Dynamic rotation supersedes static bootstrap token
+        svc.set_dynamic_path_token(
+            "my-org/private-a",
+            "rotated_new_token_9876543210".to_string(),
+            Some((
+                "secret_rw_token_0123456789".to_string(),
+                Some(Instant::now() + Duration::from_secs(60)),
+            )),
+        );
+        assert!(svc
+            .authorize_path_token(
+                "rotated_new_token_9876543210",
+                "my-org",
+                "private-a",
+                Operation::Upload
+            )
+            .is_ok());
+        // Grace token still accepted before deadline
+        assert!(svc
+            .authorize_path_token(
+                "secret_rw_token_0123456789",
+                "my-org",
+                "private-a",
+                Operation::Download
+            )
+            .is_ok());
+
+        // Once grace is removed (or expired), old bootstrap token is strictly revoked
+        svc.set_dynamic_path_token(
+            "my-org/private-a",
+            "rotated_new_token_9876543210".to_string(),
+            None,
+        );
+        assert!(svc
+            .authorize_path_token(
+                "secret_rw_token_0123456789",
                 "my-org",
                 "private-a",
                 Operation::Download

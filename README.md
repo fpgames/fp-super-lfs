@@ -202,7 +202,17 @@ docker run --rm --env-file .env \
        url = https://lfs.example.com/k/<64位随机hex密钥>/your-org/your-private-repo
    ```
 - 仅拥有该私有仓库 GitHub 权限的成员能拉取到 `.lfsconfig`；服务端按 `owner/repo` 严格隔离并使用常数时间校验，同时自动脱敏服务端日志中的 `/k/[REDACTED]/...`。
-- **安全须知**：切勿将包含路径密钥的仓库转为公开（Public）；成员离职时可随时在 `.env` 替换新密钥重启服务并更新 `.lfsconfig`，旧密钥立即失效（返回 `403`）。
+- **安全须知**：切勿将包含路径密钥的仓库转为公开（Public）；建议同时开启下方**离职自动轮换**，无需任何人工操作即可实现踢人后自动换钥与全分支同步。
+- **可选全自动离职轮换（无人值守）**：在 `.env` 追加：
+  ```env
+  AUTO_ROTATE_REPOS=your-org/your-private-repo
+  AUTO_ROTATE_GITHUB_TOKEN=REPLACE_WITH_REPO_WRITE_GITHUB_TOKEN
+  AUTO_ROTATE_INTERVAL_SECS=300
+  AUTO_ROTATE_GRACE_SECS=120
+  ```
+  开启后，服务端每 5 分钟检查一次仓库协作者列表（基线持久化在 `/data/path_token_rotation.json`）：
+  - **新增成员**：仅静默更新基线，不换钥、不发 Commit；
+  - **移出成员**：自动生成全新 64 位随机密钥 → 自动提交更新仓库全部分支的 `.lfsconfig` → 持久化新密钥并在 120 秒宽限期后彻底作废旧密钥（返回 `403`）。管理员只需在 GitHub 踢人，全程零手工运维。
 
 > **多项目复用**：同一个 `git-lfs-oss` 服务可直接服务 `ALLOWED_ORGS` 下的任意数量仓库，新项目只需添加各自对应的 `.lfsconfig`，无需重启服务。
 
@@ -232,6 +242,10 @@ docker run --rm --env-file .env \
 | `OSS_ACCESS_KEY_ID` / `SECRET` | **是** | - | 最小权限 RAM 子账号 AccessKey |
 | `ALLOWED_ORGS` / `ALLOWED_REPOS` | 推荐 | 空 | 允许使用的 GitHub 组织 / 仓库白名单（逗号分隔） |
 | `REPO_PATH_TOKENS` | 否 | 空（关闭） | 可选：私有库零配置路径密钥（`owner/repo[:rw\|ro]:<secret>`，逗号分隔） |
+| `AUTO_ROTATE_REPOS` | 否 | 空（关闭） | 可选：监控协作者移出并自动轮换路径密钥与全分支 `.lfsconfig` 的私有仓库列表 |
+| `AUTO_ROTATE_GITHUB_TOKEN` | 开启自动轮换时 | 回退 `GITHUB_SSH_RESOLVER_TOKEN` | 用于读取协作者名单并更新 `.lfsconfig` 的 GitHub Token |
+| `AUTO_ROTATE_INTERVAL_SECS` | 否 | `300` | 检查协作者变更的轮询间隔（秒，60~86400） |
+| `AUTO_ROTATE_GRACE_SECS` | 否 | `120` | 全分支 `.lfsconfig` 同步完成后旧密钥的宽限时长（秒，之后返回 `403`） |
 | `AUTH_CACHE_TTL_SECS` | 否 | `600` | GitHub 权限校验缓存 TTL（秒） |
 | `LFS_DOWNLOAD_CHECK_EXISTS` | 否 | `false` | 下载前是否先发 OSS `HEAD` 检查（默认 `false` 最快） |
 
