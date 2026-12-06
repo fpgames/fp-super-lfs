@@ -5,6 +5,36 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use url::Url;
 
+pub const DEFAULT_ECS_METADATA_URL: &str = "http://100.100.100.200";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticOssCredentials {
+    pub access_key_id: String,
+    pub access_key_secret: String,
+    pub security_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcsRamRoleConfig {
+    pub role_name: Option<String>,
+    pub metadata_base_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OssAuthSource {
+    Static(StaticOssCredentials),
+    EcsRamRole(EcsRamRoleConfig),
+}
+
+impl OssAuthSource {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Static(_) => "static",
+            Self::EcsRamRole(_) => "ecs_ram_role",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OssConfig {
     pub bucket: String,
@@ -13,8 +43,7 @@ pub struct OssConfig {
     pub internal_endpoint: Option<EndpointSpec>,
     pub download_base_url: Option<BaseUrlSpec>,
     pub key_prefix: String,
-    pub access_key_id: String,
-    pub access_key_secret: String,
+    pub auth: OssAuthSource,
     pub presign_expires_secs: u64,
 }
 
@@ -171,8 +200,18 @@ impl OssConfig {
             .trim_matches('/')
             .to_string();
 
-        let access_key_id = require_env("OSS_ACCESS_KEY_ID")?;
-        let access_key_secret = require_env("OSS_ACCESS_KEY_SECRET")?;
+        let metadata_base_url = match env_opt("OSS_ECS_METADATA_URL") {
+            Some(raw) => parse_metadata_base_url(&raw)?,
+            None => DEFAULT_ECS_METADATA_URL.to_string(),
+        };
+        let auth = resolve_oss_auth_source(
+            env_opt("OSS_AUTH_MODE").as_deref(),
+            env_opt("OSS_ACCESS_KEY_ID"),
+            env_opt("OSS_ACCESS_KEY_SECRET"),
+            env_opt("OSS_SECURITY_TOKEN"),
+            env_opt("OSS_ECS_RAM_ROLE"),
+            metadata_base_url,
+        )?;
 
         let presign_expires_secs: u64 = parse_env_or("OSS_PRESIGN_EXPIRES_SECS", 900)?;
         if presign_expires_secs == 0 || presign_expires_secs > 604_800 {
@@ -186,8 +225,7 @@ impl OssConfig {
             internal_endpoint,
             download_base_url,
             key_prefix,
-            access_key_id,
-            access_key_secret,
+            auth,
             presign_expires_secs,
         })
     }
@@ -496,6 +534,105 @@ fn parse_owner_repo_list_for(raw: &str, env_name: &str) -> Result<Vec<(String, S
     Ok(out)
 }
 
+fn parse_metadata_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url =
+        Url::parse(trimmed).with_context(|| format!("invalid OSS_ECS_METADATA_URL: {raw}"))?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        bail!("OSS_ECS_METADATA_URL scheme must be http or https, got: {scheme}");
+    }
+    if url.host_str().is_none() {
+        bail!("OSS_ECS_METADATA_URL missing host: {raw}");
+    }
+    if !url.path().is_empty() && url.path() != "/" {
+        bail!("OSS_ECS_METADATA_URL must not include a path: {raw}");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("OSS_ECS_METADATA_URL must not include a query or fragment: {raw}");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_ecs_role_name(raw: Option<String>) -> Result<Option<String>> {
+    match raw {
+        Some(role) => {
+            let trimmed = role.trim().trim_matches('/').to_string();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.contains('/') || trimmed.chars().any(char::is_whitespace) {
+                bail!("invalid OSS_ECS_RAM_ROLE: '{trimmed}'");
+            }
+            Ok(Some(trimmed))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn resolve_oss_auth_source(
+    auth_mode_raw: Option<&str>,
+    ak_id: Option<String>,
+    ak_secret: Option<String>,
+    security_token: Option<String>,
+    ecs_role_raw: Option<String>,
+    metadata_base_url: String,
+) -> Result<OssAuthSource> {
+    let mode = auth_mode_raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+    let role_name = normalize_ecs_role_name(ecs_role_raw)?;
+
+    match mode.as_str() {
+        "static" => {
+            let access_key_id =
+                ak_id.context("OSS_ACCESS_KEY_ID is required when OSS_AUTH_MODE=static")?;
+            let access_key_secret =
+                ak_secret.context("OSS_ACCESS_KEY_SECRET is required when OSS_AUTH_MODE=static")?;
+            Ok(OssAuthSource::Static(StaticOssCredentials {
+                access_key_id,
+                access_key_secret,
+                security_token,
+            }))
+        }
+        "ecs_ram_role" | "ecs-ram-role" => Ok(OssAuthSource::EcsRamRole(EcsRamRoleConfig {
+            role_name,
+            metadata_base_url,
+        })),
+        "auto" => {
+            let has_ak_id = ak_id.is_some();
+            let has_ak_secret = ak_secret.is_some();
+            if has_ak_id != has_ak_secret {
+                bail!("OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET must both be set together");
+            }
+            if security_token.is_some() && !has_ak_id {
+                bail!("OSS_SECURITY_TOKEN requires OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET");
+            }
+            if has_ak_id && role_name.is_some() {
+                bail!(
+                    "both static OSS_ACCESS_KEY_* and OSS_ECS_RAM_ROLE are set; unset one or set OSS_AUTH_MODE explicitly"
+                );
+            }
+            if let (Some(access_key_id), Some(access_key_secret)) = (ak_id, ak_secret) {
+                Ok(OssAuthSource::Static(StaticOssCredentials {
+                    access_key_id,
+                    access_key_secret,
+                    security_token,
+                }))
+            } else {
+                Ok(OssAuthSource::EcsRamRole(EcsRamRoleConfig {
+                    role_name,
+                    metadata_base_url,
+                }))
+            }
+        }
+        other => {
+            bail!("invalid OSS_AUTH_MODE '{other}'; expected 'auto', 'static', or 'ecs_ram_role'")
+        }
+    }
+}
+
 pub fn validate_public_read_conflicts(
     public_read_repos: &HashSet<String>,
     repo_path_tokens: &[RepoPathToken],
@@ -586,6 +723,115 @@ mod tests {
         assert!(parse_repo_path_tokens("org/repo:admin:0123456789abcdef").is_err());
         assert!(parse_repo_path_tokens("org/repo:01234567/89abcdef").is_err());
         assert!(parse_repo_path_tokens("missing_slash:0123456789abcdef").is_err());
+    }
+
+    #[test]
+    fn resolve_oss_auth_source_handles_static_sts_and_ecs_ram_role() {
+        let base = DEFAULT_ECS_METADATA_URL.to_string();
+
+        let static_auth = resolve_oss_auth_source(
+            None,
+            Some("AKID".to_string()),
+            Some("SECRET".to_string()),
+            Some("STS-TOK".to_string()),
+            None,
+            base.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            static_auth,
+            OssAuthSource::Static(StaticOssCredentials {
+                access_key_id: "AKID".to_string(),
+                access_key_secret: "SECRET".to_string(),
+                security_token: Some("STS-TOK".to_string()),
+            })
+        );
+
+        let auto_ram = resolve_oss_auth_source(
+            None,
+            None,
+            None,
+            None,
+            Some("my-lfs-role".to_string()),
+            base.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            auto_ram,
+            OssAuthSource::EcsRamRole(EcsRamRoleConfig {
+                role_name: Some("my-lfs-role".to_string()),
+                metadata_base_url: base.clone(),
+            })
+        );
+
+        let auto_discover =
+            resolve_oss_auth_source(None, None, None, None, None, base.clone()).unwrap();
+        assert_eq!(
+            auto_discover,
+            OssAuthSource::EcsRamRole(EcsRamRoleConfig {
+                role_name: None,
+                metadata_base_url: base.clone(),
+            })
+        );
+
+        let forced_ram = resolve_oss_auth_source(
+            Some("ecs_ram_role"),
+            Some("AKID".to_string()),
+            Some("SECRET".to_string()),
+            None,
+            None,
+            base.clone(),
+        )
+        .unwrap();
+        assert_eq!(forced_ram.kind_label(), "ecs_ram_role");
+
+        assert!(resolve_oss_auth_source(
+            None,
+            Some("AKID".to_string()),
+            None,
+            None,
+            None,
+            base.clone(),
+        )
+        .is_err());
+        assert!(resolve_oss_auth_source(
+            None,
+            None,
+            None,
+            Some("STS-TOK".to_string()),
+            None,
+            base.clone(),
+        )
+        .is_err());
+        assert!(resolve_oss_auth_source(
+            None,
+            Some("AKID".to_string()),
+            Some("SECRET".to_string()),
+            None,
+            Some("my-role".to_string()),
+            base.clone(),
+        )
+        .is_err());
+        assert!(
+            resolve_oss_auth_source(Some("static"), None, None, None, None, base.clone()).is_err()
+        );
+        assert!(resolve_oss_auth_source(Some("unknown"), None, None, None, None, base).is_err());
+    }
+
+    #[test]
+    fn parse_metadata_base_url_validates_format() {
+        assert_eq!(
+            parse_metadata_base_url("http://100.100.100.200/").unwrap(),
+            "http://100.100.100.200"
+        );
+        assert_eq!(
+            parse_metadata_base_url("http://127.0.0.1:8088").unwrap(),
+            "http://127.0.0.1:8088"
+        );
+        assert!(parse_metadata_base_url("ftp://100.100.100.200").is_err());
+        assert!(parse_metadata_base_url("http://100.100.100.200/extra").is_err());
+        assert!(parse_metadata_base_url("http://100.100.100.200?foo=bar").is_err());
+        assert!(parse_metadata_base_url("http://100.100.100.200#frag").is_err());
     }
 
     #[test]

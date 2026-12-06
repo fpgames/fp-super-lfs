@@ -280,12 +280,11 @@ async fn serve_batch(
         None => state.auth.authorize(headers, owner, repo, op).await?,
     }
 
-    let expires_in = state.config.oss.presign_expires_secs;
     let max_size = state.config.max_object_size_bytes;
 
     let objects = match op {
         Operation::Download => {
-            process_download_batch(state, owner, repo, req.objects, expires_in, max_size).await
+            process_download_batch(state, owner, repo, req.objects, max_size).await
         }
         Operation::Upload => {
             let auth_header = if path_token.is_some() {
@@ -339,39 +338,53 @@ async fn process_download_batch(
     owner: &str,
     repo: &str,
     req_objects: Vec<RequestObject>,
-    expires_in: u64,
     max_size: u64,
 ) -> Vec<ResponseObject> {
+    let concurrency = state.config.oss_head_concurrency;
     if !state.config.download_check_exists {
-        return req_objects
-            .into_iter()
-            .map(|obj| {
+        return stream::iter(req_objects)
+            .map(|obj| async move {
                 if let Some(err_obj) = validate_request_object(&obj, max_size) {
                     return err_obj;
                 }
                 let size = obj.size as u64;
                 let key = state.config.oss.object_key(owner, repo, &obj.oid);
-                let href = state.oss.presign_download(&key);
-                ResponseObject {
-                    oid: obj.oid,
-                    size,
-                    authenticated: Some(true),
-                    actions: Some(ObjectActions {
-                        download: Some(ActionLink {
-                            href,
-                            header: None,
-                            expires_in,
+                match state.oss.presign_download(&key).await {
+                    Ok(signed) => ResponseObject {
+                        oid: obj.oid,
+                        size,
+                        authenticated: Some(true),
+                        actions: Some(ObjectActions {
+                            download: Some(ActionLink {
+                                href: signed.href,
+                                header: None,
+                                expires_in: signed.expires_in,
+                            }),
+                            upload: None,
+                            verify: None,
                         }),
-                        upload: None,
-                        verify: None,
-                    }),
-                    error: None,
+                        error: None,
+                    },
+                    Err(e) => {
+                        warn!(error = %e, oid = %obj.oid, "OSS presign failed during download batch");
+                        ResponseObject {
+                            oid: obj.oid,
+                            size,
+                            authenticated: None,
+                            actions: None,
+                            error: Some(ObjectError {
+                                code: 500,
+                                message: "Storage signing failed".to_string(),
+                            }),
+                        }
+                    }
                 }
             })
-            .collect();
+            .buffered(concurrency)
+            .collect()
+            .await;
     }
 
-    let concurrency = state.config.oss_head_concurrency;
     stream::iter(req_objects)
         .map(|obj| async move {
             if let Some(err_obj) = validate_request_object(&obj, max_size) {
@@ -380,24 +393,36 @@ async fn process_download_batch(
             let size = obj.size as u64;
             let key = state.config.oss.object_key(owner, repo, &obj.oid);
             match state.oss.head_object(&key).await {
-                Ok(Some(_)) => {
-                    let href = state.oss.presign_download(&key);
-                    ResponseObject {
+                Ok(Some(_)) => match state.oss.presign_download(&key).await {
+                    Ok(signed) => ResponseObject {
                         oid: obj.oid,
                         size,
                         authenticated: Some(true),
                         actions: Some(ObjectActions {
                             download: Some(ActionLink {
-                                href,
+                                href: signed.href,
                                 header: None,
-                                expires_in,
+                                expires_in: signed.expires_in,
                             }),
                             upload: None,
                             verify: None,
                         }),
                         error: None,
+                    },
+                    Err(e) => {
+                        warn!(error = %e, oid = %obj.oid, "OSS presign failed during download batch");
+                        ResponseObject {
+                            oid: obj.oid,
+                            size,
+                            authenticated: None,
+                            actions: None,
+                            error: Some(ObjectError {
+                                code: 500,
+                                message: "Storage signing failed".to_string(),
+                            }),
+                        }
                     }
-                }
+                },
                 Ok(None) => ResponseObject {
                     oid: obj.oid,
                     size,
@@ -436,7 +461,6 @@ async fn process_upload_batch(
     auth_header: Option<String>,
     path_token: Option<&str>,
 ) -> Vec<ResponseObject> {
-    let expires_in = state.config.oss.presign_expires_secs;
     let max_size = state.config.max_object_size_bytes;
     let concurrency = state.config.oss_head_concurrency;
     let verify_url_base = if state.config.enable_verify {
@@ -474,40 +498,54 @@ async fn process_upload_batch(
                             error: None,
                         }
                     }
-                    Ok(_) => {
-                        let href = state.oss.presign_upload(&key);
-                        let verify = verify_url.map(|v_href| {
-                            let mut h = HashMap::new();
-                            if let Some(a) = auth_hdr {
-                                h.insert("Authorization".to_string(), a);
-                            }
-                            ActionLink {
-                                href: v_href,
-                                header: if h.is_empty() { None } else { Some(h) },
-                                expires_in,
-                            }
-                        });
-                        let mut upload_headers = HashMap::new();
-                        upload_headers.insert(
-                            "Content-Type".to_string(),
-                            "application/octet-stream".to_string(),
-                        );
-                        ResponseObject {
-                            oid: obj.oid,
-                            size,
-                            authenticated: Some(true),
-                            actions: Some(ObjectActions {
-                                download: None,
-                                upload: Some(ActionLink {
-                                    href,
-                                    header: Some(upload_headers),
-                                    expires_in,
+                    Ok(_) => match state.oss.presign_upload(&key).await {
+                        Ok(signed) => {
+                            let verify = verify_url.map(|v_href| {
+                                let mut h = HashMap::new();
+                                if let Some(a) = auth_hdr {
+                                    h.insert("Authorization".to_string(), a);
+                                }
+                                ActionLink {
+                                    href: v_href,
+                                    header: if h.is_empty() { None } else { Some(h) },
+                                    expires_in: signed.expires_in,
+                                }
+                            });
+                            let mut upload_headers = HashMap::new();
+                            upload_headers.insert(
+                                "Content-Type".to_string(),
+                                "application/octet-stream".to_string(),
+                            );
+                            ResponseObject {
+                                oid: obj.oid,
+                                size,
+                                authenticated: Some(true),
+                                actions: Some(ObjectActions {
+                                    download: None,
+                                    upload: Some(ActionLink {
+                                        href: signed.href,
+                                        header: Some(upload_headers),
+                                        expires_in: signed.expires_in,
+                                    }),
+                                    verify,
                                 }),
-                                verify,
-                            }),
-                            error: None,
+                                error: None,
+                            }
                         }
-                    }
+                        Err(e) => {
+                            warn!(error = %e, oid = %obj.oid, "OSS presign failed during upload batch");
+                            ResponseObject {
+                                oid: obj.oid,
+                                size,
+                                authenticated: None,
+                                actions: None,
+                                error: Some(ObjectError {
+                                    code: 500,
+                                    message: "Storage signing failed".to_string(),
+                                }),
+                            }
+                        }
+                    },
                     Err(e) => {
                         warn!(error = %e, oid = %obj.oid, "OSS HEAD check failed during upload batch");
                         ResponseObject {
@@ -654,7 +692,7 @@ pub fn is_valid_oid(oid: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AuthConfig, EndpointSpec, OssConfig};
+    use crate::config::{AuthConfig, EndpointSpec, OssAuthSource, OssConfig, StaticOssCredentials};
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
@@ -667,8 +705,11 @@ mod tests {
             internal_endpoint: None,
             download_base_url: None,
             key_prefix: "lfs".to_string(),
-            access_key_id: "AKIDTEST".to_string(),
-            access_key_secret: "SECRETTEST".to_string(),
+            auth: OssAuthSource::Static(StaticOssCredentials {
+                access_key_id: "AKIDTEST".to_string(),
+                access_key_secret: "SECRETTEST".to_string(),
+                security_token: None,
+            }),
             presign_expires_secs: 900,
         };
         let cfg = ServerConfig {

@@ -116,6 +116,7 @@ async fn main() -> Result<()> {
 
             let oss_cfg = OssConfig::from_env()?;
             let oss = OssClient::new(oss_cfg, use_internal_endpoint)?;
+            oss.warm_credentials().await?;
             run_migrate(
                 oss,
                 MigrateOptions {
@@ -137,6 +138,7 @@ async fn main() -> Result<()> {
             init_tracing("pretty", "info");
             let oss_cfg = OssConfig::from_env()?;
             let oss = OssClient::new(oss_cfg, use_internal_endpoint)?;
+            oss.warm_credentials().await?;
             run_verify_oss(&oss, write_test).await?;
         }
     }
@@ -151,6 +153,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
 
     let bind_addr = config.bind;
     let oss = OssClient::new(config.oss.clone(), true)?;
+    oss.warm_credentials().await?;
     let auth = AuthService::new(config.auth.clone())?;
     let auto_rotate_opt = config.auto_rotate.clone();
     let public_url_opt = config.public_url.clone();
@@ -201,6 +204,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         bind = %bind_addr,
         bucket = %state.config.oss.bucket,
         region = %state.config.oss.region,
+        oss_auth = state.config.oss.auth.kind_label(),
         internal_ops = state.config.oss.internal_endpoint.is_some(),
         download_check_exists = state.config.download_check_exists,
         public_read_repos = state.config.auth.public_read_repos.len(),
