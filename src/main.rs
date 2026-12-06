@@ -203,6 +203,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         region = %state.config.oss.region,
         internal_ops = state.config.oss.internal_endpoint.is_some(),
         download_check_exists = state.config.download_check_exists,
+        public_read_repos = state.config.auth.public_read_repos.len(),
         repo_path_tokens = state.config.auth.repo_path_tokens.len(),
         auto_rotate_repos = auto_rotate_count,
         allowed_orgs = ?state.config.auth.allowed_orgs,

@@ -893,6 +893,7 @@ mod tests {
             github_api_base_url: format!("http://{addr}"),
             allowed_orgs: ["example-org".to_string()].into_iter().collect(),
             allowed_repos: Default::default(),
+            public_read_repos: Default::default(),
             cache_ttl_secs: 60,
             static_read_tokens: vec![],
             static_write_tokens: vec![],

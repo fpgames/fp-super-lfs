@@ -44,6 +44,7 @@ pub struct AuthConfig {
     pub github_api_base_url: String,
     pub allowed_orgs: HashSet<String>,
     pub allowed_repos: HashSet<String>,
+    pub public_read_repos: HashSet<String>,
     pub cache_ttl_secs: u64,
     pub static_read_tokens: Vec<String>,
     pub static_write_tokens: Vec<String>,
@@ -231,6 +232,10 @@ impl ServerConfig {
 
         let allowed_orgs = parse_csv_lower("ALLOWED_ORGS");
         let allowed_repos = parse_csv_lower("ALLOWED_REPOS");
+        let public_read_repos = match env_opt("PUBLIC_READ_REPOS") {
+            Some(raw) => parse_public_read_repos(&raw)?,
+            None => HashSet::new(),
+        };
         let cache_ttl_secs: u64 = parse_env_or("AUTH_CACHE_TTL_SECS", 600)?;
         let static_read_tokens = parse_csv_raw("STATIC_READ_TOKENS");
         let static_write_tokens = parse_csv_raw("STATIC_WRITE_TOKENS");
@@ -288,6 +293,12 @@ impl ServerConfig {
             None => None,
         };
 
+        validate_public_read_conflicts(
+            &public_read_repos,
+            &repo_path_tokens,
+            auto_rotate.as_ref().map(|c| c.repos.as_slice()),
+        )?;
+
         Ok(Self {
             bind,
             public_url,
@@ -298,6 +309,7 @@ impl ServerConfig {
                 github_api_base_url,
                 allowed_orgs,
                 allowed_repos,
+                public_read_repos,
                 cache_ttl_secs,
                 static_read_tokens,
                 static_write_tokens,
@@ -441,6 +453,24 @@ pub fn parse_repo_path_tokens(raw: &str) -> Result<Vec<RepoPathToken>> {
 }
 
 pub fn parse_owner_repo_list(raw: &str) -> Result<Vec<(String, String)>> {
+    parse_owner_repo_list_for(raw, "AUTO_ROTATE_REPOS")
+}
+
+pub fn parse_public_read_repos(raw: &str) -> Result<HashSet<String>> {
+    let pairs = parse_owner_repo_list_for(raw, "PUBLIC_READ_REPOS")?;
+    Ok(pairs
+        .into_iter()
+        .map(|(owner, repo)| {
+            format!(
+                "{}/{}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            )
+        })
+        .collect())
+}
+
+fn parse_owner_repo_list_for(raw: &str, env_name: &str) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for (idx, item) in raw.split(',').enumerate() {
         let entry = item.trim();
@@ -449,7 +479,7 @@ pub fn parse_owner_repo_list(raw: &str) -> Result<Vec<(String, String)>> {
         }
         let Some((owner, repo)) = entry.split_once('/') else {
             bail!(
-                "invalid AUTO_ROTATE_REPOS entry #{} ('{entry}'); expected 'owner/repo'",
+                "invalid {env_name} entry #{} ('{entry}'); expected 'owner/repo'",
                 idx + 1
             );
         };
@@ -457,13 +487,43 @@ pub fn parse_owner_repo_list(raw: &str) -> Result<Vec<(String, String)>> {
         let repo = repo.trim().trim_end_matches(".git");
         if owner.is_empty() || repo.is_empty() || repo.contains('/') {
             bail!(
-                "invalid AUTO_ROTATE_REPOS entry #{} ('{entry}'); expected 'owner/repo'",
+                "invalid {env_name} entry #{} ('{entry}'); expected 'owner/repo'",
                 idx + 1
             );
         }
         out.push((owner.to_string(), repo.to_string()));
     }
     Ok(out)
+}
+
+pub fn validate_public_read_conflicts(
+    public_read_repos: &HashSet<String>,
+    repo_path_tokens: &[RepoPathToken],
+    auto_rotate_repos: Option<&[(String, String)]>,
+) -> Result<()> {
+    for entry in repo_path_tokens {
+        if public_read_repos.contains(&entry.repo_key) {
+            bail!(
+                "repository '{}' cannot be listed in both PUBLIC_READ_REPOS and REPO_PATH_TOKENS (path tokens are for private repositories only)",
+                entry.repo_key
+            );
+        }
+    }
+    if let Some(repos) = auto_rotate_repos {
+        for (owner, repo) in repos {
+            let key = format!(
+                "{}/{}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            );
+            if public_read_repos.contains(&key) {
+                bail!(
+                    "repository '{key}' cannot be listed in both PUBLIC_READ_REPOS and AUTO_ROTATE_REPOS (auto-rotation is for private repositories only)"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_valid_bucket_name(name: &str) -> bool {
@@ -526,5 +586,39 @@ mod tests {
         assert!(parse_repo_path_tokens("org/repo:admin:0123456789abcdef").is_err());
         assert!(parse_repo_path_tokens("org/repo:01234567/89abcdef").is_err());
         assert!(parse_repo_path_tokens("missing_slash:0123456789abcdef").is_err());
+    }
+
+    #[test]
+    fn parse_public_read_repos_normalizes_and_validates() {
+        let parsed =
+            parse_public_read_repos("My-Org/Public-One.git, example-org/Demo-Two ").unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains("my-org/public-one"));
+        assert!(parsed.contains("example-org/demo-two"));
+
+        assert!(parse_public_read_repos("invalid_without_slash").is_err());
+        assert!(parse_public_read_repos("org/too/many").is_err());
+    }
+
+    #[test]
+    fn validate_public_read_conflicts_rejects_overlap_with_private_modes() {
+        let public = parse_public_read_repos("example-org/public-demo").unwrap();
+        let path_tokens = vec![RepoPathToken {
+            repo_key: "example-org/private-demo".to_string(),
+            token: "0123456789abcdef".to_string(),
+            allow_upload: true,
+        }];
+        let auto_rotate = vec![("example-org".to_string(), "private-demo".to_string())];
+        assert!(validate_public_read_conflicts(&public, &path_tokens, Some(&auto_rotate)).is_ok());
+
+        let conflicting_tokens = vec![RepoPathToken {
+            repo_key: "example-org/public-demo".to_string(),
+            token: "0123456789abcdef".to_string(),
+            allow_upload: true,
+        }];
+        assert!(validate_public_read_conflicts(&public, &conflicting_tokens, None).is_err());
+
+        let conflicting_rotate = vec![("Example-Org".to_string(), "Public-Demo".to_string())];
+        assert!(validate_public_read_conflicts(&public, &[], Some(&conflicting_rotate)).is_err());
     }
 }

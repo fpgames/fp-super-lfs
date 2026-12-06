@@ -126,6 +126,16 @@ impl AuthService {
         Ok(())
     }
 
+    /// Returns true if `owner/repo` is explicitly allowlisted for anonymous downloads.
+    pub fn is_public_read_repo(&self, owner: &str, repo: &str) -> bool {
+        let full_l = format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        );
+        self.config.public_read_repos.contains(&full_l)
+    }
+
     /// Authorize an incoming request for `owner/repo` and `op`.
     pub async fn authorize(
         &self,
@@ -135,6 +145,14 @@ impl AuthService {
         op: Operation,
     ) -> Result<(), AppError> {
         self.check_repo_allowed(owner, repo)?;
+
+        if op == Operation::Download && self.is_public_read_repo(owner, repo) {
+            debug!(
+                owner,
+                repo, "allowing anonymous download for public-read repository"
+            );
+            return Ok(());
+        }
 
         let token = extract_token(headers).ok_or_else(|| {
             AppError::unauthorized(
@@ -432,6 +450,7 @@ mod tests {
             github_api_base_url: "https://api.github.com".to_string(),
             allowed_orgs: ["my-org".to_string()].into_iter().collect(),
             allowed_repos: Default::default(),
+            public_read_repos: Default::default(),
             cache_ttl_secs: 60,
             static_read_tokens: vec![],
             static_write_tokens: vec![],
@@ -443,6 +462,55 @@ mod tests {
         assert!(svc.check_repo_allowed("other-org", "demo").is_err());
     }
 
+    #[tokio::test]
+    async fn public_read_repo_allows_anonymous_download_only() {
+        let svc = AuthService::new(AuthConfig {
+            github_api_base_url: "https://api.github.com".to_string(),
+            allowed_orgs: ["my-org".to_string()].into_iter().collect(),
+            allowed_repos: Default::default(),
+            public_read_repos: ["my-org/open-repo".to_string()].into_iter().collect(),
+            cache_ttl_secs: 60,
+            static_read_tokens: vec![],
+            static_write_tokens: vec![],
+            repo_path_tokens: vec![],
+        })
+        .unwrap();
+
+        let empty_headers = HeaderMap::new();
+        assert!(svc
+            .authorize(&empty_headers, "My-Org", "Open-Repo", Operation::Download)
+            .await
+            .is_ok());
+        // Uploads still require credentials even on public-read repos
+        assert!(matches!(
+            svc.authorize(&empty_headers, "my-org", "open-repo", Operation::Upload)
+                .await,
+            Err(AppError::Unauthorized { .. })
+        ));
+        // Non-public repos in the same org still require credentials for downloads
+        assert!(matches!(
+            svc.authorize(
+                &empty_headers,
+                "my-org",
+                "private-repo",
+                Operation::Download
+            )
+            .await,
+            Err(AppError::Unauthorized { .. })
+        ));
+        // Org allowlist is still enforced
+        assert!(matches!(
+            svc.authorize(
+                &empty_headers,
+                "other-org",
+                "open-repo",
+                Operation::Download
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
     #[test]
     fn path_token_is_scoped_to_repo_and_mode() {
         use crate::config::RepoPathToken;
@@ -450,6 +518,7 @@ mod tests {
             github_api_base_url: "https://api.github.com".to_string(),
             allowed_orgs: ["my-org".to_string()].into_iter().collect(),
             allowed_repos: Default::default(),
+            public_read_repos: Default::default(),
             cache_ttl_secs: 60,
             static_read_tokens: vec![],
             static_write_tokens: vec![],

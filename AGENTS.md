@@ -12,7 +12,7 @@
 - **数据面零中转**：服务端只处理 JSON 元数据与鉴权，绝不代理二进制大文件流。
 - **鉴权双模式与安全边界（均仅走 HTTPS 443 端口）**：
   - **私有库路径密钥模式（`REPO_PATH_TOKENS`，推荐私有库日常协作）**：提供 `/k/{path_token}/{owner}/{repo}/...` 路由，按 `owner/repo` 严格隔离与常数时间比对；Rust `TraceLayer` 与 Nginx 均对 `/k/` 路径脱敏/免记访问日志，绝不落盘明文密钥，仅限私有仓库使用；可选开启 `AUTO_ROTATE_REPOS` 在协作者移出时自动换钥并同步全分支 `.lfsconfig`。
-  - **纯 HTTPS 模式（GitHub PAT / Actions `GITHUB_TOKEN`）**：面向 CI、公开仓库或按人隔离只读/写入权限场景；内存中仅以 `SHA-256(token):owner/repo` 作 `moka` 缓存键，不保存明文 Token。
+  - **纯 HTTPS 模式（GitHub PAT / Actions `GITHUB_TOKEN`，可选公开库匿名读）**：面向 CI、公开仓库或按人隔离只读/写入权限场景；内存中仅以 `SHA-256(token):owner/repo` 作 `moka` 缓存键，不保存明文 Token。公开仓库可通过 `PUBLIC_READ_REPOS=your-org/public-repo` 显式放行匿名 `download`（零配置 `git clone`），`upload` 与 `/locks/verify` 仍强制校验 GitHub `push` 权限，且启动期禁止与 `REPO_PATH_TOKENS`/`AUTO_ROTATE_REPOS` 重叠。
 - **无状态与极简容器**：不引入数据库；容器以非 root 用户（UID 10001）、`read_only: true`、`cap_drop: ALL` 运行，仅 `/data` 挂载持久化卷保存自动轮换状态（`path_token_rotation.json`）。
 - **单二进制多子命令**：`serve` / `migrate` / `verify-oss` / `healthcheck`。
 
@@ -104,10 +104,10 @@ cargo test --all-targets
 ### 步骤 4：端到端验证与灰度切换
 1. 逐项验证：
    - **路径密钥模式（如启用）**：合法路径密钥读写 `200`、错误密钥或跨仓库路径 `403`、Nginx 与容器日志均无明文密钥泄露；若开启自动轮换，确认启动日志出现 `initialized auto-rotation baseline`。
-   - **纯 HTTPS 链路（含 CI）**：无凭据 `401`、错误 Token `401`、非白名单组织 `403`、合法 PAT / `GITHUB_TOKEN` 读写 `200`、上传去重 `HEAD` 跳过。
+   - **纯 HTTPS 链路（含 CI / 公开库）**：无凭据 `401`（若仓库在 `PUBLIC_READ_REPOS` 中则匿名 `download` 返回 `200`、匿名 `upload` / `/locks/verify` 仍返回 `401`）、错误 Token `401`、非白名单组织 `403`、合法 PAT / `GITHUB_TOKEN` 读写 `200`、上传去重 `HEAD` 跳过。
 2. 实测迁移后同条件拉取速度，交付迁移前后对比数据供用户验收；确认后再按所选模式将 `.lfsconfig` 合并至目标仓库主分支及活跃分支：
    - 路径密钥（推荐私有库）：`url = https://lfs.example.com/k/<64位hex>/your-org/your-repo`
-   - 纯 HTTPS（公开库 / 按人权限隔离）：`url = https://lfs.example.com/your-org/your-repo`
+   - 纯 HTTPS（公开库 / 按人权限隔离）：`url = https://lfs.example.com/your-org/your-repo`（若启用 `PUBLIC_READ_REPOS`，建议一并配置 `locksverify = false` 以免外部贡献者推送纯代码提交时触发 `/locks/verify` 鉴权弹窗）
 
 ---
 

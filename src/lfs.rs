@@ -300,12 +300,20 @@ async fn serve_batch(
         }
     };
 
+    let auth_mode = if path_token.is_some() {
+        "path_token"
+    } else if op == Operation::Download && state.auth.is_public_read_repo(owner, repo) {
+        "public_read"
+    } else {
+        "header"
+    };
+
     info!(
         owner = %owner,
         repo = %repo,
         operation = %req.operation,
         count = objects.len(),
-        auth_mode = if path_token.is_some() { "path_token" } else { "header" },
+        auth_mode = auth_mode,
         "served LFS batch request"
     );
 
@@ -673,6 +681,9 @@ mod tests {
                 github_api_base_url: "https://api.github.com".to_string(),
                 allowed_orgs: ["example-org".to_string()].into_iter().collect(),
                 allowed_repos: Default::default(),
+                public_read_repos: ["example-org/public-demo".to_string()]
+                    .into_iter()
+                    .collect(),
                 cache_ttl_secs: 60,
                 static_read_tokens: vec!["read-token".to_string()],
                 static_write_tokens: vec!["write-token".to_string()],
@@ -892,5 +903,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ro_up.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn public_read_repo_allows_anonymous_download_but_requires_auth_for_upload_and_locks() {
+        let app = build_router(test_state());
+        let oid = "0123456789abcdef".repeat(4);
+
+        // Anonymous download succeeds with presigned URL scoped to the public repo
+        let dl_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/example-org/public-demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(format!(
+                        r#"{{"operation":"download","transfers":["basic"],"objects":[{{"oid":"{oid}","size":42}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        let dl_bytes = axum::body::to_bytes(dl_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed: BatchResponse = serde_json::from_slice(&dl_bytes).unwrap();
+        let href = &parsed.objects[0]
+            .actions
+            .as_ref()
+            .unwrap()
+            .download
+            .as_ref()
+            .unwrap()
+            .href;
+        assert!(href.contains("/lfs/example-org/public-demo/objects/01/23/"));
+        assert!(href.contains("x-oss-signature-version=OSS4-HMAC-SHA256"));
+
+        // Anonymous upload is rejected with 401 + WWW-Authenticate
+        let up_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/example-org/public-demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(format!(
+                        r#"{{"operation":"upload","objects":[{{"oid":"{oid}","size":42}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(up_resp.headers().contains_key(header::WWW_AUTHENTICATE));
+
+        // Anonymous locks/verify is rejected with 401
+        let locks_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/example-org/public-demo/locks/verify")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locks_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Private sibling repo in the same org still rejects anonymous downloads with 401
+        let priv_resp = app
+            .oneshot(
+                Request::post("/example-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(format!(
+                        r#"{{"operation":"download","objects":[{{"oid":"{oid}","size":42}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(priv_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }
