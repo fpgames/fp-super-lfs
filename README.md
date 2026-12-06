@@ -175,11 +175,11 @@ docker run --rm --env-file .env \
 ```ini
 [lfs]
     url = ssh://git@lfs.example.com:2222/your-org/your-repo
-    sshtransfer = never
 ```
-- `sshtransfer = never` 让 `git-lfs` 跳过无意义的纯 SSH 数据通道协商，直接一步走 `git-lfs-authenticate` 换取 HTTPS 地址，随后走阿里云 OSS 满速直传。
+- `git-lfs` 自动通过 `git-lfs-authenticate` 换取 HTTPS 地址与短期会话 Token，随后大文件直接走阿里云 OSS 满速并发传输。
 - **有默认 SSH 密钥或 `ssh-agent` 的成员**：首次确认主机指纹后全程免密、无密码弹窗。
 - **没有 SSH 密钥的成员**：自动平滑回退到 HTTPS 弹窗，填一次 GitHub 用户名 + PAT 永久记住。
+- *(可选个人提速：若想跳过 `git-lfs` 探测 `git-lfs-transfer`，可在本地执行 `git config --global lfs.sshtransfer never`，注意不要写入仓库 `.lfsconfig`，否则 `git-lfs` 会忽略并打印安全警告。)*
 
 #### 模式 B（纯 HTTPS，无需开 2222 端口）：
 ```ini
