@@ -1,0 +1,11 @@
+/target
+Cargo.lock.bak
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+*.pem
+*.key
+.DS_Store
+Thumbs.db

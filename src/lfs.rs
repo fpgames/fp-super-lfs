@@ -1,0 +1,643 @@
+use crate::auth::{AuthService, Operation};
+use crate::config::ServerConfig;
+use crate::error::{AppError, LFS_MEDIA_TYPE};
+use crate::oss::OssClient;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use futures::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::trace::TraceLayer;
+use tracing::{debug, info, warn};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<ServerConfig>,
+    pub auth: AuthService,
+    pub oss: OssClient,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchRequest {
+    pub operation: String,
+    #[serde(default)]
+    pub transfers: Vec<String>,
+    #[serde(default)]
+    pub objects: Vec<RequestObject>,
+    #[serde(default)]
+    pub hash_algo: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RequestObject {
+    pub oid: String,
+    pub size: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BatchResponse {
+    pub transfer: std::borrow::Cow<'static, str>,
+    pub objects: Vec<ResponseObject>,
+    pub hash_algo: std::borrow::Cow<'static, str>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ResponseObject {
+    pub oid: String,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actions: Option<ObjectActions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ObjectError>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ObjectActions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download: Option<ActionLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload: Option<ActionLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify: Option<ActionLink>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ActionLink {
+    pub href: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<HashMap<String, String>>,
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ObjectError {
+    pub code: u16,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyRequest {
+    pub oid: String,
+    pub size: i64,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/{owner}/{repo}/objects/batch", post(handle_batch))
+        .route("/{owner}/{repo}/info/lfs/objects/batch", post(handle_batch))
+        .route("/{owner}/{repo}/verify", post(handle_verify))
+        .route("/{owner}/{repo}/info/lfs/verify", post(handle_verify))
+        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        r#"{"status":"ok"}"#,
+    )
+}
+
+async fn handle_batch(
+    State(state): State<AppState>,
+    Path((owner, raw_repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let repo = normalize_repo(&raw_repo);
+    validate_owner_repo(&owner, repo)?;
+
+    let req: BatchRequest = serde_json::from_slice(&body)
+        .map_err(|e| AppError::Unprocessable(format!("invalid JSON body: {e}")))?;
+
+    if let Some(algo) = &req.hash_algo {
+        if algo != "sha256" {
+            return Err(AppError::Unprocessable(format!(
+                "unsupported hash_algo '{algo}', only 'sha256' is supported"
+            )));
+        }
+    }
+
+    if !req.transfers.is_empty() && !req.transfers.iter().any(|t| t == "basic") {
+        return Err(AppError::Unprocessable(
+            "only 'basic' transfer adapter is supported".to_string(),
+        ));
+    }
+
+    if req.objects.len() > state.config.max_batch_objects {
+        return Err(AppError::Unprocessable(format!(
+            "batch contains {} objects, exceeding limit {}",
+            req.objects.len(),
+            state.config.max_batch_objects
+        )));
+    }
+
+    let op = match req.operation.as_str() {
+        "download" => Operation::Download,
+        "upload" => Operation::Upload,
+        other => {
+            return Err(AppError::Unprocessable(format!(
+                "unsupported operation '{other}'"
+            )));
+        }
+    };
+
+    state.auth.authorize(&headers, &owner, repo, op).await?;
+
+    let expires_in = state.config.oss.presign_expires_secs;
+    let max_size = state.config.max_object_size_bytes;
+
+    let objects = match op {
+        Operation::Download => {
+            process_download_batch(&state, &owner, repo, req.objects, expires_in, max_size).await
+        }
+        Operation::Upload => {
+            let auth_header = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            process_upload_batch(
+                &state,
+                &owner,
+                repo,
+                req.objects,
+                expires_in,
+                max_size,
+                auth_header,
+            )
+            .await
+        }
+    };
+
+    info!(
+        owner = %owner,
+        repo = %repo,
+        operation = %req.operation,
+        count = objects.len(),
+        "served LFS batch request"
+    );
+
+    let payload = serde_json::to_vec(&BatchResponse {
+        transfer: std::borrow::Cow::Borrowed("basic"),
+        objects,
+        hash_algo: std::borrow::Cow::Borrowed("sha256"),
+    })
+    .map_err(|e| AppError::Internal(format!("failed to serialize response: {e}")))?;
+
+    let mut resp = (StatusCode::OK, payload).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(LFS_MEDIA_TYPE),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn process_download_batch(
+    state: &AppState,
+    owner: &str,
+    repo: &str,
+    req_objects: Vec<RequestObject>,
+    expires_in: u64,
+    max_size: u64,
+) -> Vec<ResponseObject> {
+    if !state.config.download_check_exists {
+        return req_objects
+            .into_iter()
+            .map(|obj| {
+                if let Some(err_obj) = validate_request_object(&obj, max_size) {
+                    return err_obj;
+                }
+                let size = obj.size as u64;
+                let key = state.config.oss.object_key(owner, repo, &obj.oid);
+                let href = state.oss.presign_download(&key);
+                ResponseObject {
+                    oid: obj.oid,
+                    size,
+                    authenticated: Some(true),
+                    actions: Some(ObjectActions {
+                        download: Some(ActionLink {
+                            href,
+                            header: None,
+                            expires_in,
+                        }),
+                        upload: None,
+                        verify: None,
+                    }),
+                    error: None,
+                }
+            })
+            .collect();
+    }
+
+    let concurrency = state.config.oss_head_concurrency;
+    stream::iter(req_objects)
+        .map(|obj| async move {
+            if let Some(err_obj) = validate_request_object(&obj, max_size) {
+                return err_obj;
+            }
+            let size = obj.size as u64;
+            let key = state.config.oss.object_key(owner, repo, &obj.oid);
+            match state.oss.head_object(&key).await {
+                Ok(Some(_)) => {
+                    let href = state.oss.presign_download(&key);
+                    ResponseObject {
+                        oid: obj.oid,
+                        size,
+                        authenticated: Some(true),
+                        actions: Some(ObjectActions {
+                            download: Some(ActionLink {
+                                href,
+                                header: None,
+                                expires_in,
+                            }),
+                            upload: None,
+                            verify: None,
+                        }),
+                        error: None,
+                    }
+                }
+                Ok(None) => ResponseObject {
+                    oid: obj.oid,
+                    size,
+                    authenticated: None,
+                    actions: None,
+                    error: Some(ObjectError {
+                        code: 404,
+                        message: "Object does not exist".to_string(),
+                    }),
+                },
+                Err(e) => {
+                    warn!(error = %e, oid = %obj.oid, "OSS HEAD check failed during download batch");
+                    ResponseObject {
+                        oid: obj.oid,
+                        size,
+                        authenticated: None,
+                        actions: None,
+                        error: Some(ObjectError {
+                            code: 500,
+                            message: "Storage availability check failed".to_string(),
+                        }),
+                    }
+                }
+            }
+        })
+        .buffered(concurrency)
+        .collect()
+        .await
+}
+
+async fn process_upload_batch(
+    state: &AppState,
+    owner: &str,
+    repo: &str,
+    req_objects: Vec<RequestObject>,
+    expires_in: u64,
+    max_size: u64,
+    auth_header: Option<String>,
+) -> Vec<ResponseObject> {
+    let concurrency = state.config.oss_head_concurrency;
+    let verify_url_base = if state.config.enable_verify {
+        state
+            .config
+            .public_url
+            .as_ref()
+            .map(|base| format!("{base}/{owner}/{repo}/verify"))
+    } else {
+        None
+    };
+
+    stream::iter(req_objects)
+        .map(|obj| {
+            let verify_url = verify_url_base.clone();
+            let auth_hdr = auth_header.clone();
+            async move {
+                if let Some(err_obj) = validate_request_object(&obj, max_size) {
+                    return err_obj;
+                }
+                let size = obj.size as u64;
+                let key = state.config.oss.object_key(owner, repo, &obj.oid);
+
+                match state.oss.head_object(&key).await {
+                    Ok(Some(meta)) if meta.size == size => {
+                        debug!(oid = %obj.oid, size, "object already exists in OSS, skipping upload");
+                        ResponseObject {
+                            oid: obj.oid,
+                            size,
+                            authenticated: Some(true),
+                            actions: None,
+                            error: None,
+                        }
+                    }
+                    Ok(_) => {
+                        let href = state.oss.presign_upload(&key);
+                        let verify = verify_url.map(|v_href| {
+                            let mut h = HashMap::new();
+                            if let Some(a) = auth_hdr {
+                                h.insert("Authorization".to_string(), a);
+                            }
+                            ActionLink {
+                                href: v_href,
+                                header: if h.is_empty() { None } else { Some(h) },
+                                expires_in,
+                            }
+                        });
+                        let mut upload_headers = HashMap::new();
+                        upload_headers.insert(
+                            "Content-Type".to_string(),
+                            "application/octet-stream".to_string(),
+                        );
+                        ResponseObject {
+                            oid: obj.oid,
+                            size,
+                            authenticated: Some(true),
+                            actions: Some(ObjectActions {
+                                download: None,
+                                upload: Some(ActionLink {
+                                    href,
+                                    header: Some(upload_headers),
+                                    expires_in,
+                                }),
+                                verify,
+                            }),
+                            error: None,
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, oid = %obj.oid, "OSS HEAD check failed during upload batch");
+                        ResponseObject {
+                            oid: obj.oid,
+                            size,
+                            authenticated: None,
+                            actions: None,
+                            error: Some(ObjectError {
+                                code: 500,
+                                message: "Storage availability check failed".to_string(),
+                            }),
+                        }
+                    }
+                }
+            }
+        })
+        .buffered(concurrency)
+        .collect()
+        .await
+}
+
+async fn handle_verify(
+    State(state): State<AppState>,
+    Path((owner, raw_repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, AppError> {
+    let repo = normalize_repo(&raw_repo);
+    validate_owner_repo(&owner, repo)?;
+
+    let req: VerifyRequest = serde_json::from_slice(&body)
+        .map_err(|e| AppError::Unprocessable(format!("invalid JSON body: {e}")))?;
+
+    if !is_valid_oid(&req.oid) || req.size < 0 {
+        return Err(AppError::Unprocessable("invalid oid or size".to_string()));
+    }
+
+    state
+        .auth
+        .authorize(&headers, &owner, repo, Operation::Upload)
+        .await?;
+
+    let expected_size = req.size as u64;
+    let key = state.config.oss.object_key(&owner, repo, &req.oid);
+    match state.oss.head_object(&key).await {
+        Ok(Some(meta)) if meta.size == expected_size => Ok(StatusCode::OK),
+        Ok(Some(meta)) => Err(AppError::Unprocessable(format!(
+            "object size mismatch: expected {expected_size}, stored {}",
+            meta.size
+        ))),
+        Ok(None) => Err(AppError::NotFound(
+            "uploaded object not found in storage".to_string(),
+        )),
+        Err(e) => {
+            warn!(error = %e, oid = %req.oid, "verify HEAD request failed");
+            Err(AppError::Upstream(
+                "storage verification failed".to_string(),
+            ))
+        }
+    }
+}
+
+fn normalize_repo(raw: &str) -> &str {
+    raw.strip_suffix(".git").unwrap_or(raw)
+}
+
+fn validate_owner_repo(owner: &str, repo: &str) -> Result<(), AppError> {
+    if !is_safe_segment(owner) || !is_safe_segment(repo) {
+        return Err(AppError::BadRequest(
+            "invalid owner or repository name".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_safe_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn validate_request_object(obj: &RequestObject, max_size: u64) -> Option<ResponseObject> {
+    if !is_valid_oid(&obj.oid) {
+        return Some(ResponseObject {
+            oid: obj.oid.clone(),
+            size: obj.size.max(0) as u64,
+            authenticated: None,
+            actions: None,
+            error: Some(ObjectError {
+                code: 422,
+                message: "Invalid SHA-256 oid".to_string(),
+            }),
+        });
+    }
+    if obj.size < 0 || (obj.size as u64) > max_size {
+        return Some(ResponseObject {
+            oid: obj.oid.clone(),
+            size: obj.size.max(0) as u64,
+            authenticated: None,
+            actions: None,
+            error: Some(ObjectError {
+                code: 422,
+                message: format!("Object size must be between 0 and {max_size} bytes"),
+            }),
+        });
+    }
+    None
+}
+
+pub fn is_valid_oid(oid: &str) -> bool {
+    oid.len() == 64 && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AuthConfig, EndpointSpec, OssConfig};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        let oss_cfg = OssConfig {
+            bucket: "example-bucket".to_string(),
+            region: "cn-shanghai".to_string(),
+            endpoint: EndpointSpec::parse("https://oss-cn-shanghai.aliyuncs.com").unwrap(),
+            internal_endpoint: None,
+            download_base_url: None,
+            key_prefix: "lfs".to_string(),
+            access_key_id: "AKIDTEST".to_string(),
+            access_key_secret: "SECRETTEST".to_string(),
+            presign_expires_secs: 900,
+        };
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:8080".parse().unwrap(),
+            public_url: None,
+            log_format: "pretty".to_string(),
+            log_level: "info".to_string(),
+            oss: oss_cfg.clone(),
+            auth: AuthConfig {
+                github_api_base_url: "https://api.github.com".to_string(),
+                allowed_orgs: ["example-org".to_string()].into_iter().collect(),
+                allowed_repos: Default::default(),
+                cache_ttl_secs: 60,
+                static_read_tokens: vec!["read-token".to_string()],
+                static_write_tokens: vec!["write-token".to_string()],
+            },
+            download_check_exists: false,
+            enable_verify: false,
+            oss_head_concurrency: 8,
+            max_batch_objects: 100,
+            max_object_size_bytes: 1024 * 1024,
+        };
+        AppState {
+            auth: AuthService::new(cfg.auth.clone()).unwrap(),
+            oss: OssClient::new(oss_cfg, false).unwrap(),
+            config: Arc::new(cfg),
+        }
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_ok() {
+        let app = build_router(test_state());
+        let resp = app
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_batch_returns_401_with_www_authenticate() {
+        let app = build_router(test_state());
+        let oid = "a".repeat(64);
+        let body = format!(r#"{{"operation":"download","objects":[{{"oid":"{oid}","size":10}}]}}"#);
+        let resp = app
+            .oneshot(
+                Request::post("/example-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+    }
+
+    #[tokio::test]
+    async fn download_batch_returns_presigned_oss_url_and_strips_dot_git() {
+        let app = build_router(test_state());
+        let oid = "0123456789abcdef".repeat(4);
+        let body = format!(
+            r#"{{"operation":"download","transfers":["basic"],"objects":[{{"oid":"{oid}","size":42}}]}}"#
+        );
+        let resp = app
+            .oneshot(
+                Request::post("/example-org/demo.git/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .header(header::AUTHORIZATION, "Bearer read-token")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed: BatchResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.transfer, "basic");
+        assert_eq!(parsed.objects.len(), 1);
+        let dl = parsed.objects[0]
+            .actions
+            .as_ref()
+            .unwrap()
+            .download
+            .as_ref()
+            .unwrap();
+        assert!(dl.href.contains("/lfs/example-org/demo/objects/01/23/"));
+        assert!(dl.href.contains("x-oss-signature-version=OSS4-HMAC-SHA256"));
+    }
+
+    #[tokio::test]
+    async fn disallowed_org_returns_403() {
+        let app = build_router(test_state());
+        let oid = "a".repeat(64);
+        let body = format!(r#"{{"operation":"download","objects":[{{"oid":"{oid}","size":10}}]}}"#);
+        let resp = app
+            .oneshot(
+                Request::post("/other-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .header(header::AUTHORIZATION, "Bearer read-token")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn readonly_static_token_cannot_upload() {
+        let app = build_router(test_state());
+        let oid = "b".repeat(64);
+        let body = format!(r#"{{"operation":"upload","objects":[{{"oid":"{oid}","size":10}}]}}"#);
+        let resp = app
+            .oneshot(
+                Request::post("/example-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .header(header::AUTHORIZATION, "Bearer read-token")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Falls through static read token check to GitHub API where fake token gets 401/403/502
+        assert_ne!(resp.status(), StatusCode::OK);
+    }
+}

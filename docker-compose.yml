@@ -1,0 +1,26 @@
+name: git-lfs-oss
+
+services:
+  git-lfs-oss:
+    image: ${LFS_IMAGE:-git-lfs-oss:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - ${LFS_ENV_FILE:-.env}
+    ports:
+      - "${LFS_HOST_BIND:-127.0.0.1:8080}:8080/tcp"
+    mem_limit: ${LFS_MEM_LIMIT:-128m}
+    cpus: ${LFS_CPUS:-1.0}
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

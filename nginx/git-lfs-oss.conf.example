@@ -1,0 +1,63 @@
+# Example production Nginx reverse proxy for git-lfs-oss
+# Replace lfs.example.com and certificate paths with your own domain.
+#
+# Note: Only lightweight Git LFS Batch API JSON metadata passes through Nginx
+# and git-lfs-oss. All binary file transfers go directly between the Git LFS
+# client and Alibaba Cloud OSS via V4 presigned URLs.
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name lfs.example.com;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/acme;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name lfs.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/lfs.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/lfs.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # Batch requests are pure JSON (typically a few KB; cap at 2 MiB)
+    client_max_body_size 2m;
+
+    # Keep /healthz private from the public Internet
+    location = /healthz {
+        return 404;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Preserve Git LFS Authorization header for GitHub token verification
+        proxy_pass_request_headers on;
+
+        # Never cache presigned URL responses
+        add_header Cache-Control "no-store" always;
+        proxy_buffering off;
+
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 30s;
+    }
+}

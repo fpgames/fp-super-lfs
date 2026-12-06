@@ -1,0 +1,332 @@
+use crate::config::AuthConfig;
+use crate::error::AppError;
+use anyhow::Context;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use http::HeaderMap;
+use moka::future::Cache;
+use reqwest::{Client, StatusCode};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+use tracing::{debug, warn};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Download,
+    Upload,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RepoAccess {
+    pub can_pull: bool,
+    pub can_push: bool,
+}
+
+#[derive(Clone)]
+pub struct AuthService {
+    config: Arc<AuthConfig>,
+    http: Client,
+    /// Cache key: `<sha256(token)>:<owner>/<repo>` -> RepoAccess.
+    /// Never stores raw tokens in memory keys.
+    cache: Cache<String, RepoAccess>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRepoResponse {
+    #[serde(default)]
+    private: bool,
+    permissions: Option<GitHubPermissions>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubPermissions {
+    #[serde(default)]
+    pull: bool,
+    #[serde(default)]
+    push: bool,
+    #[serde(default)]
+    admin: bool,
+    #[serde(default)]
+    maintain: bool,
+}
+
+impl AuthService {
+    pub fn new(config: AuthConfig) -> anyhow::Result<Self> {
+        let http = Client::builder()
+            .pool_max_idle_per_host(32)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .user_agent(concat!("git-lfs-oss/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("failed to build GitHub auth HTTP client")?;
+
+        let cache = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(config.cache_ttl_secs.max(1)))
+            .build();
+
+        Ok(Self {
+            config: Arc::new(config),
+            http,
+            cache,
+        })
+    }
+
+    /// Enforce org/repo allowlists before doing any upstream auth calls.
+    pub fn check_repo_allowed(&self, owner: &str, repo: &str) -> Result<(), AppError> {
+        let owner_l = owner.to_ascii_lowercase();
+        let full_l = format!("{owner_l}/{}", repo.to_ascii_lowercase());
+
+        if !self.config.allowed_orgs.is_empty() && !self.config.allowed_orgs.contains(&owner_l) {
+            return Err(AppError::Forbidden(format!(
+                "organization '{owner}' is not permitted by this LFS server"
+            )));
+        }
+        if !self.config.allowed_repos.is_empty() && !self.config.allowed_repos.contains(&full_l) {
+            return Err(AppError::Forbidden(format!(
+                "repository '{owner}/{repo}' is not permitted by this LFS server"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Authorize an incoming request for `owner/repo` and `op`.
+    pub async fn authorize(
+        &self,
+        headers: &HeaderMap,
+        owner: &str,
+        repo: &str,
+        op: Operation,
+    ) -> Result<(), AppError> {
+        self.check_repo_allowed(owner, repo)?;
+
+        let token = extract_token(headers).ok_or_else(|| {
+            AppError::unauthorized(
+                "missing credentials; provide your GitHub username and Personal Access Token",
+            )
+        })?;
+
+        if self.matches_static_write(&token) {
+            return Ok(());
+        }
+        if op == Operation::Download && self.matches_static_read(&token) {
+            return Ok(());
+        }
+
+        let access = self.resolve_github_access(&token, owner, repo).await?;
+        let allowed = match op {
+            Operation::Download => access.can_pull,
+            Operation::Upload => access.can_push,
+        };
+
+        if !allowed {
+            let need = match op {
+                Operation::Download => "read (pull)",
+                Operation::Upload => "write (push)",
+            };
+            return Err(AppError::Forbidden(format!(
+                "GitHub credentials lack {need} permission on {owner}/{repo}"
+            )));
+        }
+
+        Ok(())
+    }
+
+    fn matches_static_read(&self, candidate: &str) -> bool {
+        self.config
+            .static_read_tokens
+            .iter()
+            .any(|t| constant_time_str_eq(t, candidate))
+    }
+
+    fn matches_static_write(&self, candidate: &str) -> bool {
+        self.config
+            .static_write_tokens
+            .iter()
+            .any(|t| constant_time_str_eq(t, candidate))
+    }
+
+    async fn resolve_github_access(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<RepoAccess, AppError> {
+        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let cache_key = format!(
+            "{token_hash}:{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        );
+
+        let result: Result<RepoAccess, Arc<AppError>> = self
+            .cache
+            .try_get_with(cache_key, async {
+                self.query_github_repo_access(token, owner, repo).await
+            })
+            .await;
+
+        match result {
+            Ok(access) => Ok(access),
+            Err(arc_err) => match arc_err.as_ref() {
+                AppError::Unauthorized { message } => Err(AppError::unauthorized(message.clone())),
+                AppError::Forbidden(m) => Err(AppError::Forbidden(m.clone())),
+                AppError::NotFound(m) => Err(AppError::NotFound(m.clone())),
+                AppError::Upstream(m) => Err(AppError::Upstream(m.clone())),
+                other => Err(AppError::Internal(other.to_string())),
+            },
+        }
+    }
+
+    async fn query_github_repo_access(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<RepoAccess, AppError> {
+        let url = format!("{}/repos/{owner}/{repo}", self.config.github_api_base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| {
+                warn!(error = %e, owner, repo, "GitHub API request failed");
+                AppError::Upstream("failed to contact GitHub API for permission check".to_string())
+            })?;
+
+        match resp.status() {
+            StatusCode::OK => {
+                let body: GitHubRepoResponse = resp.json().await.map_err(|e| {
+                    warn!(error = %e, "failed to parse GitHub repo response");
+                    AppError::Upstream("invalid response from GitHub API".to_string())
+                })?;
+
+                let (can_pull, can_push) = match body.permissions {
+                    Some(p) => (
+                        p.pull || p.push || p.maintain || p.admin,
+                        p.push || p.maintain || p.admin,
+                    ),
+                    None => (!body.private, false),
+                };
+
+                debug!(
+                    owner,
+                    repo, can_pull, can_push, "verified GitHub repo access"
+                );
+                Ok(RepoAccess { can_pull, can_push })
+            }
+            StatusCode::UNAUTHORIZED => {
+                Err(AppError::unauthorized("invalid or expired GitHub token"))
+            }
+            StatusCode::FORBIDDEN => Err(AppError::Forbidden(
+                "GitHub API denied access for this token (insufficient scope or rate limited)"
+                    .to_string(),
+            )),
+            StatusCode::NOT_FOUND => Err(AppError::Forbidden(format!(
+                "repository {owner}/{repo} not found or token lacks access"
+            ))),
+            status => {
+                warn!(%status, owner, repo, "unexpected status from GitHub API");
+                Err(AppError::Upstream(format!(
+                    "GitHub API returned unexpected status {status}"
+                )))
+            }
+        }
+    }
+}
+
+/// Extract a GitHub token from `Authorization: Basic ...` or `Authorization: Bearer ...`.
+///
+/// For Basic auth:
+/// - `username:token` -> uses `token`
+/// - `token:` (password empty, e.g. PAT passed as username) -> uses `token`
+pub fn extract_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Some(rest) = strip_prefix_ignore_ascii_case(raw, "Bearer ") {
+        let tok = rest.trim();
+        return (!tok.is_empty()).then(|| tok.to_string());
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(raw, "Basic ") {
+        let decoded = BASE64.decode(rest.trim()).ok()?;
+        let creds = String::from_utf8(decoded).ok()?;
+        let (user, pass) = creds.split_once(':')?;
+        let pass = pass.trim();
+        let user = user.trim();
+        if !pass.is_empty() {
+            return Some(pass.to_string());
+        }
+        if !user.is_empty() {
+            return Some(user.to_string());
+        }
+    }
+    None
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn extract_token_supports_basic_and_bearer() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok_example_123"),
+        );
+        assert_eq!(extract_token(&h).as_deref(), Some("tok_example_123"));
+
+        let basic = BASE64.encode("alice:tok_example_456");
+        h.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {basic}")).unwrap(),
+        );
+        assert_eq!(extract_token(&h).as_deref(), Some("tok_example_456"));
+
+        let basic_user_only = BASE64.encode("tok_example_useronly:");
+        h.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {basic_user_only}")).unwrap(),
+        );
+        assert_eq!(extract_token(&h).as_deref(), Some("tok_example_useronly"));
+    }
+
+    #[test]
+    fn allowlist_blocks_unlisted_orgs() {
+        let svc = AuthService::new(AuthConfig {
+            github_api_base_url: "https://api.github.com".to_string(),
+            allowed_orgs: ["my-org".to_string()].into_iter().collect(),
+            allowed_repos: Default::default(),
+            cache_ttl_secs: 60,
+            static_read_tokens: vec![],
+            static_write_tokens: vec![],
+        })
+        .unwrap();
+
+        assert!(svc.check_repo_allowed("My-Org", "demo").is_ok());
+        assert!(svc.check_repo_allowed("other-org", "demo").is_err());
+    }
+}
