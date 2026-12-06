@@ -142,6 +142,54 @@ impl AuthService {
         Ok(())
     }
 
+    /// Authorize an incoming request authenticated by a repo-scoped URL path token (`/k/<token>/<owner>/<repo>/...`).
+    ///
+    /// Intended for private repositories where access to `.lfsconfig` already requires repository
+    /// authentication on GitHub. Always enforces `ALLOWED_ORGS` / `ALLOWED_REPOS` and scopes each
+    /// token strictly to its configured `owner/repo`.
+    pub fn authorize_path_token(
+        &self,
+        path_token: &str,
+        owner: &str,
+        repo: &str,
+        op: Operation,
+    ) -> Result<(), AppError> {
+        self.check_repo_allowed(owner, repo)?;
+
+        let repo_key = format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        );
+
+        let mut matched_any = false;
+        let mut matched_upload = false;
+        for entry in &self.config.repo_path_tokens {
+            if entry.repo_key == repo_key && constant_time_str_eq(&entry.token, path_token) {
+                matched_any = true;
+                if entry.allow_upload {
+                    matched_upload = true;
+                }
+            }
+        }
+
+        if !matched_any {
+            return Err(AppError::Forbidden(
+                "invalid or revoked repository path token; run `git pull` to update .lfsconfig"
+                    .to_string(),
+            ));
+        }
+
+        if op == Operation::Upload && !matched_upload {
+            return Err(AppError::Forbidden(format!(
+                "repository path token is read-only for {owner}/{repo}"
+            )));
+        }
+
+        debug!(owner, repo, op = ?op, "verified repo-scoped path token");
+        Ok(())
+    }
+
     fn matches_static_read(&self, candidate: &str) -> bool {
         self.config
             .static_read_tokens
@@ -334,6 +382,7 @@ mod tests {
                 cache_ttl_secs: 60,
                 static_read_tokens: vec![],
                 static_write_tokens: vec![],
+                repo_path_tokens: vec![],
             },
             TokenSigner::new(None),
         )
@@ -341,5 +390,86 @@ mod tests {
 
         assert!(svc.check_repo_allowed("My-Org", "demo").is_ok());
         assert!(svc.check_repo_allowed("other-org", "demo").is_err());
+    }
+
+    #[test]
+    fn path_token_is_scoped_to_repo_and_mode() {
+        use crate::config::RepoPathToken;
+        let svc = AuthService::new(
+            AuthConfig {
+                github_api_base_url: "https://api.github.com".to_string(),
+                allowed_orgs: ["my-org".to_string()].into_iter().collect(),
+                allowed_repos: Default::default(),
+                cache_ttl_secs: 60,
+                static_read_tokens: vec![],
+                static_write_tokens: vec![],
+                repo_path_tokens: vec![
+                    RepoPathToken {
+                        repo_key: "my-org/private-a".to_string(),
+                        token: "secret_rw_token_0123456789".to_string(),
+                        allow_upload: true,
+                    },
+                    RepoPathToken {
+                        repo_key: "my-org/private-a".to_string(),
+                        token: "secret_ro_token_0123456789".to_string(),
+                        allow_upload: false,
+                    },
+                ],
+            },
+            TokenSigner::new(None),
+        )
+        .unwrap();
+
+        assert!(svc
+            .authorize_path_token(
+                "secret_rw_token_0123456789",
+                "My-Org",
+                "Private-A",
+                Operation::Download
+            )
+            .is_ok());
+        assert!(svc
+            .authorize_path_token(
+                "secret_rw_token_0123456789",
+                "my-org",
+                "private-a",
+                Operation::Upload
+            )
+            .is_ok());
+        // Cross-repo access rejected
+        assert!(svc
+            .authorize_path_token(
+                "secret_rw_token_0123456789",
+                "my-org",
+                "private-b",
+                Operation::Download
+            )
+            .is_err());
+        // Read-only token allows download, blocks upload
+        assert!(svc
+            .authorize_path_token(
+                "secret_ro_token_0123456789",
+                "my-org",
+                "private-a",
+                Operation::Download
+            )
+            .is_ok());
+        assert!(svc
+            .authorize_path_token(
+                "secret_ro_token_0123456789",
+                "my-org",
+                "private-a",
+                Operation::Upload
+            )
+            .is_err());
+        // Wrong token rejected
+        assert!(svc
+            .authorize_path_token(
+                "wrong_token_0123456789",
+                "my-org",
+                "private-a",
+                Operation::Download
+            )
+            .is_err());
     }
 }

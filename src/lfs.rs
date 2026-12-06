@@ -90,6 +90,15 @@ pub struct VerifyRequest {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let trace_layer = TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+        let redacted = redact_uri_path(req.uri().path());
+        tracing::info_span!(
+            "http_request",
+            method = %req.method(),
+            uri = %redacted,
+        )
+    });
+
     Router::new()
         .route("/healthz", get(healthz))
         .route("/{owner}/{repo}/objects/batch", post(handle_batch))
@@ -101,9 +110,45 @@ pub fn build_router(state: AppState) -> Router {
             "/{owner}/{repo}/info/lfs/locks/verify",
             post(handle_locks_verify),
         )
+        // Optional repo-scoped path-token routes for zero-config private repositories
+        .route(
+            "/k/{path_token}/{owner}/{repo}/objects/batch",
+            post(handle_path_token_batch),
+        )
+        .route(
+            "/k/{path_token}/{owner}/{repo}/info/lfs/objects/batch",
+            post(handle_path_token_batch),
+        )
+        .route(
+            "/k/{path_token}/{owner}/{repo}/verify",
+            post(handle_path_token_verify),
+        )
+        .route(
+            "/k/{path_token}/{owner}/{repo}/info/lfs/verify",
+            post(handle_path_token_verify),
+        )
+        .route(
+            "/k/{path_token}/{owner}/{repo}/locks/verify",
+            post(handle_path_token_locks_verify),
+        )
+        .route(
+            "/k/{path_token}/{owner}/{repo}/info/lfs/locks/verify",
+            post(handle_path_token_locks_verify),
+        )
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
-        .layer(TraceLayer::new_for_http())
+        .layer(trace_layer)
         .with_state(state)
+}
+
+/// Redact the secret segment in `/k/<token>/...` URLs so tokens never appear in server logs.
+pub fn redact_uri_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix("/k/") {
+        if let Some((_, tail)) = rest.split_once('/') {
+            return std::borrow::Cow::Owned(format!("/k/[REDACTED]/{tail}"));
+        }
+        return std::borrow::Cow::Borrowed("/k/[REDACTED]");
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 /// Minimal no-op locks/verify handler so `git push` never emits noisy
@@ -113,12 +158,37 @@ async fn handle_locks_verify(
     Path((owner, raw_repo)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let repo = normalize_repo(&raw_repo);
-    validate_owner_repo(&owner, repo)?;
-    state
-        .auth
-        .authorize(&headers, &owner, repo, Operation::Upload)
-        .await?;
+    serve_locks_verify(&state, &owner, &raw_repo, &headers, None).await
+}
+
+async fn handle_path_token_locks_verify(
+    State(state): State<AppState>,
+    Path((path_token, owner, raw_repo)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    serve_locks_verify(&state, &owner, &raw_repo, &headers, Some(&path_token)).await
+}
+
+async fn serve_locks_verify(
+    state: &AppState,
+    owner: &str,
+    raw_repo: &str,
+    headers: &HeaderMap,
+    path_token: Option<&str>,
+) -> Result<Response, AppError> {
+    let repo = normalize_repo(raw_repo);
+    validate_owner_repo(owner, repo)?;
+    match path_token {
+        Some(tok) => state
+            .auth
+            .authorize_path_token(tok, owner, repo, Operation::Upload)?,
+        None => {
+            state
+                .auth
+                .authorize(headers, owner, repo, Operation::Upload)
+                .await?;
+        }
+    }
 
     let mut resp = (StatusCode::OK, r#"{"ours":[],"theirs":[]}"#).into_response();
     resp.headers_mut().insert(
@@ -147,8 +217,28 @@ async fn handle_batch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
-    let repo = normalize_repo(&raw_repo);
-    validate_owner_repo(&owner, repo)?;
+    serve_batch(&state, &owner, &raw_repo, &headers, body, None).await
+}
+
+async fn handle_path_token_batch(
+    State(state): State<AppState>,
+    Path((path_token, owner, raw_repo)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    serve_batch(&state, &owner, &raw_repo, &headers, body, Some(&path_token)).await
+}
+
+async fn serve_batch(
+    state: &AppState,
+    owner: &str,
+    raw_repo: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    path_token: Option<&str>,
+) -> Result<Response, AppError> {
+    let repo = normalize_repo(raw_repo);
+    validate_owner_repo(owner, repo)?;
 
     let req: BatchRequest = serde_json::from_slice(&body)
         .map_err(|e| AppError::Unprocessable(format!("invalid JSON body: {e}")))?;
@@ -185,30 +275,28 @@ async fn handle_batch(
         }
     };
 
-    state.auth.authorize(&headers, &owner, repo, op).await?;
+    match path_token {
+        Some(tok) => state.auth.authorize_path_token(tok, owner, repo, op)?,
+        None => state.auth.authorize(headers, owner, repo, op).await?,
+    }
 
     let expires_in = state.config.oss.presign_expires_secs;
     let max_size = state.config.max_object_size_bytes;
 
     let objects = match op {
         Operation::Download => {
-            process_download_batch(&state, &owner, repo, req.objects, expires_in, max_size).await
+            process_download_batch(state, owner, repo, req.objects, expires_in, max_size).await
         }
         Operation::Upload => {
-            let auth_header = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            process_upload_batch(
-                &state,
-                &owner,
-                repo,
-                req.objects,
-                expires_in,
-                max_size,
-                auth_header,
-            )
-            .await
+            let auth_header = if path_token.is_some() {
+                None
+            } else {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+            };
+            process_upload_batch(state, owner, repo, req.objects, auth_header, path_token).await
         }
     };
 
@@ -217,6 +305,7 @@ async fn handle_batch(
         repo = %repo,
         operation = %req.operation,
         count = objects.len(),
+        auth_mode = if path_token.is_some() { "path_token" } else { "header" },
         "served LFS batch request"
     );
 
@@ -336,17 +425,21 @@ async fn process_upload_batch(
     owner: &str,
     repo: &str,
     req_objects: Vec<RequestObject>,
-    expires_in: u64,
-    max_size: u64,
     auth_header: Option<String>,
+    path_token: Option<&str>,
 ) -> Vec<ResponseObject> {
+    let expires_in = state.config.oss.presign_expires_secs;
+    let max_size = state.config.max_object_size_bytes;
     let concurrency = state.config.oss_head_concurrency;
     let verify_url_base = if state.config.enable_verify {
         state
             .config
             .public_url
             .as_ref()
-            .map(|base| format!("{base}/{owner}/{repo}/verify"))
+            .map(|base| match path_token {
+                Some(tok) => format!("{base}/k/{tok}/{owner}/{repo}/verify"),
+                None => format!("{base}/{owner}/{repo}/verify"),
+            })
     } else {
         None
     };
@@ -434,8 +527,28 @@ async fn handle_verify(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, AppError> {
-    let repo = normalize_repo(&raw_repo);
-    validate_owner_repo(&owner, repo)?;
+    serve_verify(&state, &owner, &raw_repo, &headers, body, None).await
+}
+
+async fn handle_path_token_verify(
+    State(state): State<AppState>,
+    Path((path_token, owner, raw_repo)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, AppError> {
+    serve_verify(&state, &owner, &raw_repo, &headers, body, Some(&path_token)).await
+}
+
+async fn serve_verify(
+    state: &AppState,
+    owner: &str,
+    raw_repo: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    path_token: Option<&str>,
+) -> Result<StatusCode, AppError> {
+    let repo = normalize_repo(raw_repo);
+    validate_owner_repo(owner, repo)?;
 
     let req: VerifyRequest = serde_json::from_slice(&body)
         .map_err(|e| AppError::Unprocessable(format!("invalid JSON body: {e}")))?;
@@ -444,13 +557,20 @@ async fn handle_verify(
         return Err(AppError::Unprocessable("invalid oid or size".to_string()));
     }
 
-    state
-        .auth
-        .authorize(&headers, &owner, repo, Operation::Upload)
-        .await?;
+    match path_token {
+        Some(tok) => state
+            .auth
+            .authorize_path_token(tok, owner, repo, Operation::Upload)?,
+        None => {
+            state
+                .auth
+                .authorize(headers, owner, repo, Operation::Upload)
+                .await?;
+        }
+    }
 
     let expected_size = req.size as u64;
-    let key = state.config.oss.object_key(&owner, repo, &req.oid);
+    let key = state.config.oss.object_key(owner, repo, &req.oid);
     match state.oss.head_object(&key).await {
         Ok(Some(meta)) if meta.size == expected_size => Ok(StatusCode::OK),
         Ok(Some(meta)) => Err(AppError::Unprocessable(format!(
@@ -556,6 +676,18 @@ mod tests {
                 cache_ttl_secs: 60,
                 static_read_tokens: vec!["read-token".to_string()],
                 static_write_tokens: vec!["write-token".to_string()],
+                repo_path_tokens: vec![
+                    crate::config::RepoPathToken {
+                        repo_key: "example-org/demo".to_string(),
+                        token: "demo_secret_rw_token_0123456789".to_string(),
+                        allow_upload: true,
+                    },
+                    crate::config::RepoPathToken {
+                        repo_key: "example-org/demo".to_string(),
+                        token: "demo_secret_ro_token_0123456789".to_string(),
+                        allow_upload: false,
+                    },
+                ],
             },
             download_check_exists: false,
             enable_verify: false,
@@ -671,5 +803,96 @@ mod tests {
             .unwrap();
         // Falls through static read token check to GitHub API where fake token gets 401/403/502
         assert_ne!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn redact_uri_path_masks_path_tokens() {
+        assert_eq!(
+            redact_uri_path("/k/super_secret_token_1234/org/repo/objects/batch"),
+            "/k/[REDACTED]/org/repo/objects/batch"
+        );
+        assert_eq!(redact_uri_path("/k/onlytoken"), "/k/[REDACTED]");
+        assert_eq!(
+            redact_uri_path("/org/repo/objects/batch"),
+            "/org/repo/objects/batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn path_token_download_and_locks_verify_work_without_auth_header() {
+        let app = build_router(test_state());
+        let oid = "0123456789abcdef".repeat(4);
+        let body = format!(
+            r#"{{"operation":"download","transfers":["basic"],"objects":[{{"oid":"{oid}","size":42}}]}}"#
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/k/demo_secret_rw_token_0123456789/example-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let locks_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/k/demo_secret_rw_token_0123456789/example-org/demo/locks/verify")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locks_resp.status(), StatusCode::OK);
+
+        // Wrong token -> 403 (never 401 Basic challenge)
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/k/wrong_token_0000000000/example-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(format!(
+                        r#"{{"operation":"download","objects":[{{"oid":"{oid}","size":42}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+        // Cross-repo token -> 403
+        let cross_resp = app
+            .clone()
+            .oneshot(
+                Request::post(
+                    "/k/demo_secret_rw_token_0123456789/example-org/other-repo/objects/batch",
+                )
+                .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                .body(Body::from(format!(
+                    r#"{{"operation":"download","objects":[{{"oid":"{oid}","size":42}}]}}"#
+                )))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_resp.status(), StatusCode::FORBIDDEN);
+
+        // Read-only path token blocks upload -> 403
+        let ro_up = app
+            .oneshot(
+                Request::post("/k/demo_secret_ro_token_0123456789/example-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(format!(
+                        r#"{{"operation":"upload","objects":[{{"oid":"{oid}","size":42}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ro_up.status(), StatusCode::FORBIDDEN);
     }
 }

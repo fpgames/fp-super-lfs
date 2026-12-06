@@ -10,9 +10,10 @@
 
 核心不变量：
 - **数据面零中转**：服务端只处理 JSON 元数据与鉴权，绝不代理二进制大文件流。
-- **鉴权双模式与安全边界**：
+- **鉴权三模式与安全边界**：
   - HTTP 模式支持 GitHub PAT（内存中仅以 `SHA-256(token):owner/repo` 作 `moka` 缓存键）及 SSH 签发的短期 HMAC Token（`lfs1.*`，严格绑定单仓库与操作类型）。
   - 内建 SSH 模式（`russh`）仅响应 `git-lfs-authenticate <owner>/<repo> <download|upload>`，拒绝一切 shell/PTY/转发/其他命令；未命中组织成员公钥时，仅返回**不含任何凭据**的纯 HTTPS `href`，交由 HTTPS 层强制鉴权。
+  - 可选私有库路径密钥模式（`REPO_PATH_TOKENS`，默认关闭）：提供 `/k/{path_token}/{owner}/{repo}/...` 路由，按 `owner/repo` 严格隔离与常数时间比对；Rust `TraceLayer` 与 Nginx 均对 `/k/` 路径脱敏/免记访问日志，绝不落盘明文密钥，仅限私有仓库使用。
 - **无状态与极简容器**：不引入数据库；容器以非 root 用户（UID 10001）、`read_only: true`、`cap_drop: ALL` 运行，仅 `/data` 挂载持久化卷保存 Ed25519 SSH Host Key。
 - **单二进制多子命令**：`serve` / `migrate` / `verify-oss` / `healthcheck`。
 

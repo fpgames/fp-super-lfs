@@ -32,6 +32,14 @@ pub struct BaseUrlSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct RepoPathToken {
+    /// Canonical lowercase `owner/repo` that this path token is scoped to.
+    pub repo_key: String,
+    pub token: String,
+    pub allow_upload: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct AuthConfig {
     pub github_api_base_url: String,
     pub allowed_orgs: HashSet<String>,
@@ -39,6 +47,7 @@ pub struct AuthConfig {
     pub cache_ttl_secs: u64,
     pub static_read_tokens: Vec<String>,
     pub static_write_tokens: Vec<String>,
+    pub repo_path_tokens: Vec<RepoPathToken>,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +236,10 @@ impl ServerConfig {
         let cache_ttl_secs: u64 = parse_env_or("AUTH_CACHE_TTL_SECS", 600)?;
         let static_read_tokens = parse_csv_raw("STATIC_READ_TOKENS");
         let static_write_tokens = parse_csv_raw("STATIC_WRITE_TOKENS");
+        let repo_path_tokens = match env_opt("REPO_PATH_TOKENS") {
+            Some(raw) => parse_repo_path_tokens(&raw)?,
+            None => Vec::new(),
+        };
 
         let download_check_exists = parse_bool_or("LFS_DOWNLOAD_CHECK_EXISTS", false)?;
         let enable_verify = parse_bool_or("LFS_ENABLE_VERIFY", false)?;
@@ -292,6 +305,7 @@ impl ServerConfig {
                 cache_ttl_secs,
                 static_read_tokens,
                 static_write_tokens,
+                repo_path_tokens,
             },
             download_check_exists,
             enable_verify,
@@ -360,6 +374,77 @@ fn parse_csv_raw(key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Parse `REPO_PATH_TOKENS` entries of the form:
+/// - `owner/repo:<secret>` (read + write)
+/// - `owner/repo:rw:<secret>` (read + write)
+/// - `owner/repo:ro:<secret>` (read-only)
+///
+/// Comma-separated; multiple entries for the same `owner/repo` are allowed (e.g. during rotation).
+pub fn parse_repo_path_tokens(raw: &str) -> Result<Vec<RepoPathToken>> {
+    let mut out = Vec::new();
+    for (idx, item) in raw.split(',').enumerate() {
+        let entry = item.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = entry.split(':').collect();
+        let (raw_repo, allow_upload, secret) = match parts.as_slice() {
+            [repo, tok] => (*repo, true, *tok),
+            [repo, mode, tok] => match mode.trim().to_ascii_lowercase().as_str() {
+                "rw" => (*repo, true, *tok),
+                "ro" => (*repo, false, *tok),
+                other => bail!(
+                    "invalid mode '{other}' in REPO_PATH_TOKENS entry #{}; expected 'rw' or 'ro'",
+                    idx + 1
+                ),
+            },
+            _ => bail!(
+                "invalid REPO_PATH_TOKENS entry #{}; expected 'owner/repo:<secret>' or 'owner/repo:rw|ro:<secret>'",
+                idx + 1
+            ),
+        };
+
+        let Some((owner, repo_name)) = raw_repo.trim().split_once('/') else {
+            bail!(
+                "invalid repo in REPO_PATH_TOKENS entry #{}; expected 'owner/repo'",
+                idx + 1
+            );
+        };
+        let owner = owner.trim().to_ascii_lowercase();
+        let repo_name = repo_name
+            .trim()
+            .trim_end_matches(".git")
+            .to_ascii_lowercase();
+        if owner.is_empty() || repo_name.is_empty() || repo_name.contains('/') {
+            bail!("invalid owner/repo in REPO_PATH_TOKENS entry #{}", idx + 1);
+        }
+
+        let token = secret.trim();
+        if token.len() < 16 {
+            bail!(
+                "REPO_PATH_TOKENS entry #{} for {owner}/{repo_name} has a token shorter than 16 characters",
+                idx + 1
+            );
+        }
+        if !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            bail!(
+                "REPO_PATH_TOKENS entry #{} for {owner}/{repo_name} must use URL-safe characters [A-Za-z0-9_-]",
+                idx + 1
+            );
+        }
+
+        out.push(RepoPathToken {
+            repo_key: format!("{owner}/{repo_name}"),
+            token: token.to_string(),
+            allow_upload,
+        });
+    }
+    Ok(out)
+}
+
 fn is_valid_bucket_name(name: &str) -> bool {
     let len = name.len();
     if !(3..=63).contains(&len) {
@@ -399,5 +484,26 @@ mod tests {
         assert!(!is_valid_bucket_name("ab"));
         assert!(!is_valid_bucket_name("-bad"));
         assert!(!is_valid_bucket_name("BadUpper"));
+    }
+
+    #[test]
+    fn parse_repo_path_tokens_validates_and_normalizes() {
+        let parsed = parse_repo_path_tokens(
+            "My-Org/Repo-A.git:0123456789abcdef_rw,my-org/repo-a:ro:fedcba9876543210-ro",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].repo_key, "my-org/repo-a");
+        assert!(parsed[0].allow_upload);
+        assert_eq!(parsed[0].token, "0123456789abcdef_rw");
+        assert_eq!(parsed[1].repo_key, "my-org/repo-a");
+        assert!(!parsed[1].allow_upload);
+        assert_eq!(parsed[1].token, "fedcba9876543210-ro");
+
+        // Rejects short tokens, bad modes, and invalid URL characters
+        assert!(parse_repo_path_tokens("org/repo:too_short").is_err());
+        assert!(parse_repo_path_tokens("org/repo:admin:0123456789abcdef").is_err());
+        assert!(parse_repo_path_tokens("org/repo:01234567/89abcdef").is_err());
+        assert!(parse_repo_path_tokens("missing_slash:0123456789abcdef").is_err());
     }
 }

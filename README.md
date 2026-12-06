@@ -188,6 +188,22 @@ docker run --rm --env-file .env \
 ```
 - 所有成员首次拉取/推送时填一次 GitHub 用户名 + GitHub PAT，由系统 Git Credential Manager 自动记住。
 
+#### 模式 C（私有仓库终极零配置：仓库级路径密钥，仅走 443 端口）：
+适合**私有仓库（Private Repo）**且希望全体成员（无论 SSH / HTTPS / GUI / 外网 / CI）只需 `git pull`、**零弹窗、零 SSH 配置、不开 2222 端口**的场景：
+
+1. 生成 64 位随机密钥并配置到服务端 `.env`：
+   ```env
+   REPO_PATH_TOKENS=your-org/your-private-repo:<64位随机hex密钥>
+   ```
+   *(支持 `owner/repo:ro:<secret>` 只读模式，以及同仓库配多个逗号分隔密钥做平滑轮换；并在 Nginx 对 `/k/` 关闭 `access_log`。)*
+2. 在**私有仓库**根目录写入 `.lfsconfig`：
+   ```ini
+   [lfs]
+       url = https://lfs.example.com/k/<64位随机hex密钥>/your-org/your-private-repo
+   ```
+- 仅拥有该私有仓库 GitHub 权限的成员能拉取到 `.lfsconfig`；服务端按 `owner/repo` 严格隔离并使用常数时间校验，同时自动脱敏服务端日志中的 `/k/[REDACTED]/...`。
+- **安全须知**：切勿将包含路径密钥的仓库转为公开（Public）；成员离职时可随时在 `.env` 替换新密钥重启服务并更新 `.lfsconfig`，旧密钥立即失效（返回 `403`）。
+
 > **多项目复用**：同一个 `git-lfs-oss` 服务可直接服务 `ALLOWED_ORGS` 下的任意数量仓库，新项目只需添加各自对应的 `.lfsconfig`，无需重启服务。
 
 ---
@@ -215,6 +231,7 @@ docker run --rm --env-file .env \
 | `OSS_KEY_PREFIX` | 否 | `lfs` | OSS 对象键前缀 |
 | `OSS_ACCESS_KEY_ID` / `SECRET` | **是** | - | 最小权限 RAM 子账号 AccessKey |
 | `ALLOWED_ORGS` / `ALLOWED_REPOS` | 推荐 | 空 | 允许使用的 GitHub 组织 / 仓库白名单（逗号分隔） |
+| `REPO_PATH_TOKENS` | 否 | 空（关闭） | 可选：私有库零配置路径密钥（`owner/repo[:rw\|ro]:<secret>`，逗号分隔） |
 | `AUTH_CACHE_TTL_SECS` | 否 | `600` | GitHub 权限校验缓存 TTL（秒） |
 | `LFS_DOWNLOAD_CHECK_EXISTS` | 否 | `false` | 下载前是否先发 OSS `HEAD` 检查（默认 `false` 最快） |
 

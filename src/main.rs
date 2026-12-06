@@ -174,6 +174,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         internal_ops = state.config.oss.internal_endpoint.is_some(),
         download_check_exists = state.config.download_check_exists,
         ssh_enabled = ssh_cfg_opt.is_some(),
+        repo_path_tokens = state.config.auth.repo_path_tokens.len(),
         allowed_orgs = ?state.config.auth.allowed_orgs,
         "git-lfs-oss server listening"
     );
