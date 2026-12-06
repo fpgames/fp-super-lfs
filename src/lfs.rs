@@ -96,9 +96,38 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{owner}/{repo}/info/lfs/objects/batch", post(handle_batch))
         .route("/{owner}/{repo}/verify", post(handle_verify))
         .route("/{owner}/{repo}/info/lfs/verify", post(handle_verify))
+        .route("/{owner}/{repo}/locks/verify", post(handle_locks_verify))
+        .route(
+            "/{owner}/{repo}/info/lfs/locks/verify",
+            post(handle_locks_verify),
+        )
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Minimal no-op locks/verify handler so `git push` never emits noisy
+/// "Remote does not support the Git LFS locking API" warnings on every push.
+async fn handle_locks_verify(
+    State(state): State<AppState>,
+    Path((owner, raw_repo)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let repo = normalize_repo(&raw_repo);
+    validate_owner_repo(&owner, repo)?;
+    state
+        .auth
+        .authorize(&headers, &owner, repo, Operation::Upload)
+        .await?;
+
+    let mut resp = (StatusCode::OK, r#"{"ours":[],"theirs":[]}"#).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(LFS_MEDIA_TYPE),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn healthz() -> impl IntoResponse {
