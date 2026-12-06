@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -41,6 +42,17 @@ pub struct AuthConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct SshConfig {
+    pub bind: SocketAddr,
+    pub host_key_path: PathBuf,
+    pub github_resolver_token: String,
+    pub fallback_https: bool,
+    pub token_ttl_secs: u64,
+    pub key_sync_interval_secs: u64,
+    pub extra_users: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
     pub public_url: Option<String>,
@@ -53,6 +65,8 @@ pub struct ServerConfig {
     pub oss_head_concurrency: usize,
     pub max_batch_objects: usize,
     pub max_object_size_bytes: u64,
+    pub token_secret: Option<String>,
+    pub ssh: Option<SshConfig>,
 }
 
 impl EndpointSpec {
@@ -227,6 +241,44 @@ impl ServerConfig {
             bail!("LFS_MAX_BATCH_OBJECTS must be between 1 and 10000");
         }
 
+        let token_secret = env_opt("LFS_TOKEN_SECRET");
+
+        let ssh = match env_opt("LFS_SSH_BIND") {
+            Some(ssh_bind_raw) => {
+                let ssh_bind: SocketAddr = ssh_bind_raw
+                    .parse()
+                    .with_context(|| format!("invalid LFS_SSH_BIND address: {ssh_bind_raw}"))?;
+                if public_url.is_none() {
+                    bail!("LFS_PUBLIC_URL is required when LFS_SSH_BIND is enabled (e.g. https://lfs.example.com)");
+                }
+                let github_resolver_token = require_env("GITHUB_SSH_RESOLVER_TOKEN")?;
+                let host_key_path = PathBuf::from(
+                    env_opt("LFS_SSH_HOST_KEY_PATH")
+                        .unwrap_or_else(|| "/data/ssh_host_ed25519_key".to_string()),
+                );
+                let fallback_https = parse_bool_or("LFS_SSH_FALLBACK_HTTPS", true)?;
+                let token_ttl_secs: u64 = parse_env_or("LFS_SSH_TOKEN_TTL_SECS", 900)?;
+                let key_sync_interval_secs: u64 =
+                    parse_env_or("LFS_SSH_KEY_SYNC_INTERVAL_SECS", 600)?;
+                let extra_users = parse_csv_raw("LFS_SSH_EXTRA_USERS");
+
+                if token_ttl_secs == 0 || token_ttl_secs > 86_400 {
+                    bail!("LFS_SSH_TOKEN_TTL_SECS must be between 1 and 86400");
+                }
+
+                Some(SshConfig {
+                    bind: ssh_bind,
+                    host_key_path,
+                    github_resolver_token,
+                    fallback_https,
+                    token_ttl_secs,
+                    key_sync_interval_secs,
+                    extra_users,
+                })
+            }
+            None => None,
+        };
+
         Ok(Self {
             bind,
             public_url,
@@ -246,6 +298,8 @@ impl ServerConfig {
             oss_head_concurrency,
             max_batch_objects,
             max_object_size_bytes,
+            token_secret,
+            ssh,
         })
     }
 }

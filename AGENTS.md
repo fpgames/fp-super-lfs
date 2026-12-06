@@ -6,17 +6,15 @@
 
 ## 1. 仓库定位与架构边界
 
-`git-lfs-oss` 是一个**公开开源（Public）**的通用 Git LFS Batch API 服务端与迁移工具，基于 Rust (`tokio` + `axum` + `rustls`) 构建，后端对接阿里云 OSS（V4 `OSS4-HMAC-SHA256` 预签名直传）。
+`git-lfs-oss` 是一个**公开开源（Public）**的通用 Git LFS Batch API 服务端、内建 SSH 认证器与迁移工具，基于 Rust (`tokio` + `axum` + `russh` + `rustls`) 构建，后端对接阿里云 OSS（V4 `OSS4-HMAC-SHA256` 预签名直传）。
 
 核心不变量：
 - **数据面零中转**：服务端只处理 JSON 元数据与鉴权，绝不代理二进制大文件流。
-- **鉴权无持久化**：内存中仅使用 `SHA-256(token):owner/repo` 作为 `moka` 缓存键，不持久化、不打印任何明文 Token 或 AccessKey。
-- **无状态与极简容器**：不引入数据库，容器以非 root 用户、只读根文件系统（`read_only: true`）、`cap_drop: ALL` 运行。
-- **单二进制多子命令**：
-  - `git-lfs-oss serve`：启动 HTTP 服务。
-  - `git-lfs-oss migrate`：高并发流式搬运 `.git/lfs/objects` 到 OSS（自动 `ListObjectsV2` 去重 + SHA-256 校验 + 断点续传）。
-  - `git-lfs-oss verify-oss`：验证 OSS V4 签名与桶读写连通性。
-  - `git-lfs-oss healthcheck`：容器内建健康探针（不依赖 `curl`）。
+- **鉴权双模式与安全边界**：
+  - HTTP 模式支持 GitHub PAT（内存中仅以 `SHA-256(token):owner/repo` 作 `moka` 缓存键）及 SSH 签发的短期 HMAC Token（`lfs1.*`，严格绑定单仓库与操作类型）。
+  - 内建 SSH 模式（`russh`）仅响应 `git-lfs-authenticate <owner>/<repo> <download|upload>`，拒绝一切 shell/PTY/转发/其他命令；未命中组织成员公钥时，仅返回**不含任何凭据**的纯 HTTPS `href`，交由 HTTPS 层强制鉴权。
+- **无状态与极简容器**：不引入数据库；容器以非 root 用户（UID 10001）、`read_only: true`、`cap_drop: ALL` 运行，仅 `/data` 挂载持久化卷保存 Ed25519 SSH Host Key。
+- **单二进制多子命令**：`serve` / `migrate` / `verify-oss` / `healthcheck`。
 
 ---
 
@@ -26,15 +24,14 @@
 
 1. **禁止提交任何真实环境信息**：
    - 不得出现真实域名、服务器公网/内网 IP、SSH 主机别名。
-   - 不得出现任何真实私有项目名、内部业务名称、账号 ID、Bucket 名称或 RAM 用户名。
-   - 不得出现任何 AccessKey ID / AccessKey Secret / GitHub Token / htpasswd 摘要。
+   - 不得出现任何真实私有项目名、内部业务名称、账号 ID、Bucket 名称、RAM 用户名或真实 GitHub 成员名。
+   - 不得出现任何 AccessKey ID / AccessKey Secret / GitHub Token / SSH 私钥 / `LFS_TOKEN_SECRET`。
 2. **所有示例与文档必须使用标准占位符**：
    - 域名：`lfs.example.com`
    - 组织与仓库：`your-org/your-repo`、`example-org/demo`
    - Bucket：`your-lfs-bucket`、`example-bucket`
-   - 凭据：`REPLACE_WITH_YOUR_ACCESS_KEY_ID`、`REPLACE_WITH_YOUR_ACCESS_KEY_SECRET`
-3. **推送前自检命令**：
-   在每次向公共远端推送前，执行扫描确认工作区与提交历史无 `.env`、密钥前缀（如 `LTAI`、`ghp_`、`gho_`、`github_pat_`）及私有环境标识。
+   - 凭据：`REPLACE_WITH_YOUR_ACCESS_KEY_ID`、`REPLACE_WITH_YOUR_ACCESS_KEY_SECRET`、`REPLACE_WITH_READONLY_GITHUB_TOKEN`
+3. **推送前自检**：确认工作区与提交历史不含 `.env`、云厂商 AccessKey、GitHub Token、OpenSSH 私钥文件及私有环境标识。
 
 ---
 
@@ -42,11 +39,13 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `src/main.rs` | CLI 参数解析、日志初始化、优雅停机与各子命令入口 |
-| `src/config.rs` | 环境变量加载、默认值与启动期严格校验 |
+| `src/main.rs` | CLI 入口，并发运行 HTTP 与可选 SSH 服务端并共享优雅停机信号 |
+| `src/config.rs` | 环境变量加载（HTTP / OSS / Auth / SSH）与启动期严格校验 |
 | `src/oss.rs` | 阿里云 OSS V4 (`OSS4-HMAC-SHA256`) 预签名算法与异步 `HEAD/PUT/GET/ListObjectsV2` 客户端 |
-| `src/auth.rs` | HTTP Basic/Bearer 提取、组织/仓库白名单、GitHub API 权限校验、`moka` TTL 缓存、可选静态 Token 常数时间比对 |
-| `src/lfs.rs` | Axum 路由（`/{owner}/{repo}/objects/batch`、`/verify`、`/healthz`）与 LFS 协议响应组装 |
+| `src/token.rs` | SSH→HTTPS 短期 HMAC-SHA256 内部会话 Token (`lfs1.*`) 签发与常数时间验签 |
+| `src/auth.rs` | HTTP Basic/Bearer 提取、内部短期 Token 验签、白名单校验、GitHub API 权限校验与 `moka` 缓存 |
+| `src/ssh.rs` | 纯 Rust `russh` `git-lfs-authenticate` 服务端、GitHub 组织 SSH 公钥同步、持久化 Host Key 与无密钥回退 HTTPS 逻辑 |
+| `src/lfs.rs` | Axum 路由（`/{owner}/{repo}/objects/batch`、`/verify`、`/healthz`）与 LFS 协议响应 |
 | `src/migrate.rs` | 本地对象目录扫描、SHA-256 校验、OSS 列举去重与流式高并发上传 |
 | `src/error.rs` | 统一错误类型与 `application/vnd.git-lfs+json` 错误响应（401 自动携带 `WWW-Authenticate`） |
 
@@ -57,42 +56,37 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-修改 `src/oss.rs` 签名逻辑时，除单元测试外，必须在隔离的测试 Bucket 上运行 `git-lfs-oss verify-oss --write-test` 确认真实云端 V4 验签通过。
-
 ---
 
 ## 4. Agent 自动化部署与新项目接入 SOP
 
-当用户要求“为某个 GitHub 仓库部署/接入 `git-lfs-oss` 并完成迁移”时，按以下严格顺序执行，**不可颠倒步骤 3 与步骤 4**：
+当用户要求“为某个 GitHub 仓库部署/接入 `git-lfs-oss` 并完成迁移”时，按以下严格顺序执行：
 
 ### 步骤 1：部署与健康检查
-1. 在目标宿主机创建权限为 `0600` 的独立 `.env` 文件（位于 Git 仓库外或被 `.gitignore` 忽略），填入真实的 `OSS_*` 与 `ALLOWED_ORGS`。
-2. 构建或拉取镜像并通过 `docker compose up -d` 启动服务。
-3. 验证 `http://127.0.0.1:<port>/healthz` 返回 `200 OK`。
-4. 在容器内运行 `git-lfs-oss verify-oss --write-test` 确认阿里云 OSS 读写与 V4 签名全部正常。
-5. 配置 Nginx HTTPS 反代（参考 `nginx/git-lfs-oss.conf.example`）与 TLS 证书，验证公网 `https://<domain>/<org>/<repo>/objects/batch` 无凭据访问返回 `401` 且包含 `WWW-Authenticate: Basic` 响应头，非白名单组织返回 `403`。
+1. 在目标宿主机创建权限 `0600` 的 `.env`（位于 Git 仓库外），填入真实 `OSS_*`、`ALLOWED_ORGS`、`LFS_PUBLIC_URL`；若启用 SSH 免密复用，追加 `LFS_SSH_BIND=0.0.0.0:2222`、`GITHUB_SSH_RESOLVER_TOKEN` 并挂载 `/data` 持久化 SSH Host Key，确认安全组放行 TCP `2222`。
+2. 启动容器并验证 `http://127.0.0.1:<port>/healthz` 返回 `200 OK`、容器内 `git-lfs-oss verify-oss --write-test` 通过。
+3. 配置 Nginx HTTPS 反代（参考 `nginx/git-lfs-oss.conf.example`）与自动续期 TLS 证书。
 
-### 步骤 2：迁移前基准测速（建立前后对比基线）
-- 在独立临时目录中对原 GitHub LFS 拉取耗时与吞吐速率做实测记录（不要修改用户当前的日常开发工作区）。
+### 步骤 2：迁移前基准测速
+- 在独立临时裸仓中实测原 GitHub LFS 拉取耗时与速率（不修改用户日常开发工作区）。
 
 ### 步骤 3：全量迁移历史 LFS 对象（先搬完，再切换）
-1. 在干净临时目录或只读复用本地 `.git/lfs/objects` 缓存后，执行 `git lfs fetch --all` 补齐所有分支的历史 LFS 对象。
-2. 使用 `git-lfs-oss migrate --owner <org> --repo <repo> --objects-dir <dir> --concurrency 32` 搬运到 OSS（默认开启 SHA-256 校验，自动跳过 OSS 已存在的完整对象）。
-3. 核对迁移汇总：`failed == 0` 且 OSS 中对象数覆盖目标仓库全历史对象数。
+1. 通过 `git clone --mirror` 获取远端所有分支/Tag 全历史 LFS 对象清单（OID + 精确字节数）。
+2. 使用 `git-lfs-oss migrate` 并发搬运到 OSS（默认开启 SHA-256 校验），最后用 OSS `ListObjectsV2` 对账确认 `missing == 0`。
 
-### 步骤 4：测试分支验证与端到端闭环测试
-1. **不要未经验证直接改动主分支**。先在独立测试分支（或临时克隆中设置 `git config lfs.url https://<domain>/<org>/<repo>`）完成全套实测：
-   - **鉴权测试**：无凭据 `401`、错误 Token `401`、非白名单组织 `403`、合法 Token 读写 `200`。
-   - **下载测试**：全新清空 LFS 缓存后，从自建 OSS 拉取完整仓库，记录总耗时、文件数、平均速度与 `git lfs fsck` 完整性校验。
-   - **上传测试**：使用标准 `git lfs push` 推送一个小测试对象并重新拉回，验证 V4 `PUT` 预签名直传与去重跳过逻辑。
-2. 汇总**迁移前 vs 迁移后实测对比数据**交付用户验收。
-3. 经用户确认后，再将 `.lfsconfig` 合并至目标仓库主分支及各活跃分支；运行稳定后即可退订 GitHub LFS 流量包。
+### 步骤 4：端到端验证与灰度切换
+1. 验证 **HTTPS 链路**：无凭据 `401`、错误 Token `401`、非白名单组织 `403`、合法 PAT 读写 `200`、上传去重 `HEAD` 跳过。
+2. 若启用 SSH，验证 **SSH 双链路**：
+   - 已登记 GitHub SSH 公钥 → `git-lfs-authenticate` 返回含短期 `Bearer lfs1.*` 的 JSON，`git lfs fetch` 零密码弹窗直连 OSS 满速拉取。
+   - 无 SSH 密钥 / 未登记公钥 → 静默进入回退模式返回纯 `{"href":"https://..."}`（无 Token），触发 `git-lfs` 标准 HTTPS `401` 弹窗认证。
+   - 非法命令（如 `ls` / shell）→ 严格拒绝。
+3. 交付迁移前后对比数据供用户验收；确认后再将 `.lfsconfig` 合并至目标仓库主分支及活跃分支。
 
 ---
 
 ## 5. 故障排查速查
 
-- **`SignatureDoesNotMatch`**：检查 `OSS_REGION` 是否误填了 `oss-` 前缀（正确如 `cn-shanghai`）、服务器系统时钟是否同步（NTP 偏差超过 15 分钟会导致 V4 签名被拒）、以及自定义域名是否已绑定到目标 Bucket。
-- **`403 Forbidden`（来自 LFS 服务）**：检查 `ALLOWED_ORGS` / `ALLOWED_REPOS` 白名单，或确认用户的 GitHub Token 对该仓库具备对应权限（`download` 需 `pull`，`upload` 需 `push`）。
-- **`401 Unauthorized` 循环弹窗**：检查 Nginx 是否透传了 `Authorization` 头，或用户填写的 GitHub PAT 是否过期/缺少私有仓库 `repo`（或 Fine-grained `Contents: Read/Write`）权限。
-- **目标服务器无法访问 Docker Hub**：在可联网构建机 `docker build` 后推送至私有/公开 GHCR，或通过 `docker save | gzip | ssh <host> docker load` 直接导入镜像。
+- **`SignatureDoesNotMatch`**：检查 `OSS_REGION` 不要带 `oss-` 前缀、宿主机时钟同步（NTP），以及 `PUT` 需携带 `Content-Type: application/octet-stream`。
+- **SSH 总是走 HTTPS 回退没命中公钥**：确认客户端该 SSH 密钥已加入 `ssh-agent` 或位于默认 `~/.ssh/id_ed25519` / `id_rsa`，且对应公钥已添加到 GitHub 个人设置；同时确认 `GITHUB_SSH_RESOLVER_TOKEN` 具备 `read:org` 权限以拉取组织成员列表。
+- **容器重启后客户端提示 `REMOTE HOST IDENTIFICATION HAS CHANGED`**：检查 Docker Compose 是否持久化挂载了 `/data` 卷保存 `LFS_SSH_HOST_KEY_PATH`。
+- **目标服务器无法访问 Docker Hub**：在构建机 `docker build` 后推送至 GHCR，或通过 `docker save | gzip | ssh <host> docker load` 直接导入镜像。

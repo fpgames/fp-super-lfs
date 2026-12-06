@@ -14,8 +14,12 @@ services:
       - no-new-privileges:true
     env_file:
       - ${LFS_ENV_FILE:-.env}
+    volumes:
+      # Persists the auto-generated Ed25519 SSH host key across container recreates
+      - lfs-data:/data
     ports:
       - "${LFS_HOST_BIND:-127.0.0.1:8080}:8080/tcp"
+      - "${LFS_SSH_HOST_BIND:-0.0.0.0:2222}:2222/tcp"
     mem_limit: ${LFS_MEM_LIMIT:-128m}
     cpus: ${LFS_CPUS:-1.0}
     pids_limit: 128
@@ -24,3 +28,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  lfs-data:
