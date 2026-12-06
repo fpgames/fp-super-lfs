@@ -38,8 +38,6 @@ pub struct AuthService {
 
 #[derive(Debug, Deserialize)]
 struct GitHubRepoResponse {
-    #[serde(default)]
-    private: bool,
     permissions: Option<GitHubPermissions>,
 }
 
@@ -222,7 +220,10 @@ impl AuthService {
                         p.pull || p.push || p.maintain || p.admin,
                         p.push || p.maintain || p.admin,
                     ),
-                    None => (!body.private, false),
+                    // GitHub returns 404 for private repos when unauthorized, so a 200 OK
+                    // without `permissions` (e.g. GitHub Actions GITHUB_TOKEN / installation tokens)
+                    // proves read (pull) access, while never granting write (push) access.
+                    None => (true, false),
                 };
 
                 debug!(
