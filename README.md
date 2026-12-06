@@ -43,17 +43,11 @@ Git LFS Client ──(1. 几十 KB Batch JSON)──▶ fp-super-lfs (Rust：鉴
 | 准备项 | 最低要求 |
 | :--- | :--- |
 | **Linux 服务器** | 支持 Docker；建议与 OSS 同地域（服务端 `HEAD` 去重走阿里云内网免费且 ~2ms），128 MB 内存即可 |
-| **HTTPS 域名** | 已解析到服务器并可配置 Nginx 反代 `443 → 8080`（模板见 [nginx/git-lfs-oss.conf.example](nginx/git-lfs-oss.conf.example)） |
+| **HTTPS 域名** | 已解析到服务器并配 Nginx 反代 `443 → 8080`（仅需 443 端口，模板见 [nginx/git-lfs-oss.conf.example](nginx/git-lfs-oss.conf.example)） |
 | **阿里云 OSS** | 1 个**私有 Bucket** + 1 组**最小权限 RAM AccessKey**（仅 `GetObject` / `PutObject` / `ListObjects`，**严禁授予 `DeleteObject`**） |
-| **GitHub 权限** | 根据下方所选鉴权模式准备对应 GitHub Token |
+| **GitHub Token** | 1 个具备目标私有仓库读写权限的 Token（用于离职移出成员后自动轮换密钥并同步全分支 `.lfsconfig`） |
 
-### 鉴权模式选型（三选一）
-
-| 模式 | 适用场景 | 成员体验 | 服务端额外要求 |
-| :--- | :--- | :--- | :--- |
-| **私有库路径密钥 + 自动轮换（推荐）** | 私有仓库团队协作 | 仅走 443，**零配置、零弹窗**直接 `git pull`；GitHub 移出成员后自动换钥并同步全分支 `.lfsconfig` | 1 个有目标仓库读写权限的 GitHub Token（用于自动轮换） |
-| **纯 HTTPS（PAT）** | 公开 / 私有通用，不开 2222 端口 | 首次拉取填一次 GitHub 用户名 + PAT，系统 GCM 自动记住 | 无需服务端 GitHub Token |
-| **内建 SSH 自动复用** | 团队全员已配 GitHub SSH 密钥 | 复用 GitHub SSH 公钥免密拉取，无密钥自动回退 HTTPS 弹窗 | 放行 TCP `2222` + 1 个只读 Token（`read:org` + `repo`） |
+> 默认采用 **私有库路径密钥 + 离职自动轮换**：仅走 443 端口，成员无需任何客户端配置或弹窗即可直接 `git pull` / `git push`；管理员在 GitHub 踢人后自动换钥并作废旧密钥。公开仓库或 CI / 按人区分只读与写入权限时，可改用纯 HTTPS 鉴权（见 [.env.example](.env.example)）。
 
 ---
 
