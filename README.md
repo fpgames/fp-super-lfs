@@ -1,273 +1,89 @@
 # git-lfs-oss
 
-一个基于 **Rust** 构建的高性能 **Git LFS Batch API** 服务端、内建 **SSH 免密认证器** 与高速迁移工具，将 GitHub 仓库的 Git LFS 大文件托管到你自己的**阿里云 OSS**，同时直接复用 **GitHub 仓库读写权限（支持本地 SSH 密钥自动复用 + 无 SSH 时自动回退 HTTPS 登录框）**。
-
-代码继续留在 GitHub，大文件直连你的阿里云 OSS —— 既彻底解决国内拉取 GitHub LFS 缓慢的问题，也能直接停掉昂贵的 GitHub LFS 流量包，只付一份 OSS 存储/流量费用。
+**代码留在 GitHub，Git LFS 大文件直连你自己的阿里云 OSS —— 国内拉取提速 12 倍，彻底停掉 GitHub LFS 流量包，私有库成员零配置 `git pull`。**
 
 ---
 
-## 核心架构
+## 为什么换掉原生 GitHub LFS？（实测对比）
+
+以下为真实大型生产仓库（约 **50,000 个 LFS 对象 / 20.8 GB**）在国内网络、同条件冷缓存、原生 `git lfs fetch`（默认 8 并发）下的实测对比：
+
+| 对比维度 | 传统 GitHub LFS | `git-lfs-oss`（阿里云 OSS） | 实际差距 |
+| :--- | :--- | :--- | :--- |
+| **大文件拉取**（27 文件 / 87 MB） | `81.9s`（1.06 MB/s） | **`5.2s`（16.82 MB/s）** | **快 15.8×** |
+| **密集小文件拉取**（897 文件 / 126 MB） | `108.3s`（1.16 MB/s） | **`10.4s`（12.13 MB/s）** | **快 10.4×** |
+| **综合拉取耗时**（924 文件 / 213 MB） | `190.1s`（3 分 10 秒） | **`15.5s`** | **快 12.2×** |
+| **20 GB 新人克隆估算** | 约 5 小时（易断连重试） | **约 20–30 分钟满速直下** | **省出半天** |
+| **存储与流量费用** | Data Pack `$5 / 50 GB/月`，超额**直接锁库** | OSS 存储 ~¥0.12/GB·月，按量计费**不锁库** | **降本一个量级** |
+| **团队使用体验** | 国内慢、常需代理、时刻盯配额 | 私有库**零配置 / 零弹窗**；离职踢人**自动换钥** | **成员零感知** |
+| **服务端带宽占用** | — | Rust 单二进制几 MB 内存，**大文件流量零中转** | **128 MB 扛百人** |
+
+---
+
+## 1. 这个项目解决什么问题
+
+- **提速 + 降本**：Git 代码继续留在 GitHub，只把体积大、下载慢、流量贵的 LFS 二进制对象切到你自己的阿里云私有 OSS，国内直连满速且不再被 GitHub LFS 流量包锁库。
+- **流量零中转**：服务端只处理几十 KB 的 Git LFS Batch JSON 与鉴权，签发阿里云 **OSS V4 预签名链接**后由开发机 / CI 直接与 OSS 并发传输，**不占服务器公网带宽**。
+- **开箱迁移 + 多仓复用**：内置高并发校验迁移器（`migrate`，自动去重 + SHA-256 校验），一套部署即可同时服务整个组织下的多个仓库。
 
 ```text
-  [可选] 0. ssh -p 2222 git@lfs.example.com git-lfs-authenticate /org/repo download
-            ├─ 本地 SSH 公钥命中 GitHub 成员公钥 ─▶ 返回 15 分钟短期 Bearer Token + HTTPS 地址 (0 弹窗!)
-            └─ 无 SSH 密钥 / 公钥未命中 ──────────▶ 返回纯 HTTPS 地址 ─▶ 401 触发标准 Git HTTPS 登录框
-
-                       1. POST /:owner/:repo/objects/batch (仅几十 KB JSON)
-  ┌──────────────────┐ ──────────────────────────────────────────────────▶ ┌─────────────────────┐
-  │  Git LFS Client  │                                                     │  git-lfs-oss (Rust) │
-  │  (开发机 / CI)    │ ◀────────────────────────────────────────────────── │  HTTP + 内建 SSH    │
-  └──────────────────┘  3. 返回 OSS V4 预签名 URL (有效期默认 15 分钟)      └──────────┬──────────┘
-           │                                                                          │
-           │ 4. 大文件直连 OSS 满速并发上传 / 下载                                      │ 2. 校验权限 (moka 缓存)
-           │    (二进制流量 100% 不经过你的服务器)                                     ▼
-           ▼                                                                ┌───────────────────┐
-  ┌──────────────────────────┐                                              │    GitHub API     │
-  │   Alibaba Cloud OSS      │ ◀── 服务端上传去重 HEAD 优先走阿里云内网 ────│ (SSH 公钥 & 权限)  │
-  │   (私有 Bucket, V4 签名)  │                                              └───────────────────┘
-  └──────────────────────────┘
-```
-
-## 核心特性
-
-- **极致性能与极低资源占用**：Rust + `tokio` + `axum` + `russh` + `rustls` 单二进制实现，零 GC 抖动，常驻内存仅数 MB，单容器即可轻松支撑百人团队高并发。
-- **二进制流量零中转**：客户端拿到 **OSS V4（`OSS4-HMAC-SHA256`）预签名链接**后直接与阿里云 OSS 并发传输，完全不占用你服务器的公网带宽。
-- **SSH 密钥自动复用 + 优雅回退 HTTPS（零客户端插件）**：
-  - 内建纯 Rust SSH 认证服务（`git-lfs-authenticate`，默认监听 `2222`，无需配置宿主机 `sshd`）。
-  - 成员若本地已有 GitHub SSH 密钥（`ssh-agent` 或 `~/.ssh/id_ed25519` / `id_rsa`），自动完成密码学验签并校验其 GitHub 仓库读/写权限，直接签发短期内部 Token 走 HTTPS + OSS 满速传输，**无需申请 PAT、无登录弹窗**。
-  - 若成员本地没有 SSH 密钥或公钥未匹配，服务端静默进入无特权回退模式返回纯 HTTPS 地址，由原生 Git Credential Manager 弹出一次标准登录框填写 GitHub PAT 并自动记住。
-  - 自动生成并持久化 Ed25519 Server Host Key（挂载 `/data` 卷，升级重启不触发指纹变更警告）。
-- **直接复用 GitHub 权限（无需 VPN / 无需自建账号体系）**：
-  - 只读成员自动禁止上传；成员离职移出 GitHub 组织后，SSH 与 HTTPS 权限随缓存到期自动失效。
-  - 内存缓存中对 PAT 仅以 SHA-256 哈希做键，**不保存明文 Token**。
-  - 支持 `ALLOWED_ORGS` / `ALLOWED_REPOS` 白名单，防止陌生仓库滥用你的服务。
-- **多仓库天然复用**：一套部署同时服务整个组织下的多个仓库，按 `<prefix>/<owner>/<repo>/objects/<aa>/<bb>/<oid>` 严格隔离存储路径。
-- **内置高速并发迁移器 (`migrate`)**：
-  - 预先调用 `ListObjectsV2` 一次性拉取 OSS 已有对象列表，天然支持**去重与断点续传**。
-  - 支持流式上传大文件（恒定低内存占用）+ 上传前本地 **SHA-256 完整性校验** + 自动重试。
-
----
-
-## 快速开始
-
-### 第 1 步：准备阿里云 OSS 与最小权限 RAM 密钥
-
-1. **创建私有 OSS Bucket**：
-   - 地域建议与部署服务器保持同一地域（例如 `cn-shanghai`，服务端 `HEAD` 去重可直接走阿里云内网，免费且延迟 ~2ms）。
-   - 存储类型：**标准存储**；冗余类型：**本地冗余存储（LRS）**；读写权限：**私有**（保持「阻止公共访问」开启）。
-   - 关闭版本控制（LFS 对象按 SHA-256 内容寻址且不可变，无需对象版本控制）。
-
-2. **创建最小权限 RAM 策略**（不授予 `DeleteObject`，彻底防止误删或密钥泄漏导致删库）：
-
-```json
-{
-  "Version": "1",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "oss:GetObject",
-        "oss:PutObject",
-        "oss:ListObjects"
-      ],
-      "Resource": [
-        "acs:oss:*:*:your-lfs-bucket",
-        "acs:oss:*:*:your-lfs-bucket/*"
-      ]
-    }
-  ]
-}
-```
-
-> 阿里云 OSS 的 `HeadObject` 权限已包含在 `oss:GetObject` 中。
-
-3. **创建 RAM 子账号**：仅开启「使用永久 AccessKey 访问」（禁止控制台登录），绑定上述自定义策略，并妥善保存 `AccessKey ID` 和 `AccessKey Secret`。
-
----
-
-### 第 2 步：Docker 部署服务
-
-```bash
-git clone https://github.com/fpgames/git-lfs-oss.git
-cd git-lfs-oss
-
-cp .env.example .env
-chmod 600 .env
-# 编辑 .env，填入 OSS_*、ALLOWED_ORGS、LFS_PUBLIC_URL
-# 若开启 SSH 自动复用，同时取消注释 LFS_SSH_BIND=0.0.0.0:2222 并填入只读 GITHUB_SSH_RESOLVER_TOKEN
-```
-
-启动容器：
-
-```bash
-docker compose up -d --build
-```
-
-验证服务健康与 OSS V4 连通性：
-
-```bash
-curl -fsS http://127.0.0.1:8080/healthz
-# 输出: {"status":"ok"}
-
-docker compose exec git-lfs-oss git-lfs-oss verify-oss --write-test
-```
-
-若启用了 SSH 认证，检查防火墙/云安全组放行 TCP `2222`，并测试 SSH 握手：
-
-```bash
-ssh -p 2222 git@lfs.example.com "git-lfs-authenticate /your-org/your-repo download"
-# 命中 GitHub SSH 公钥时，返回包含短期 Authorization: Bearer lfs1.... 的 JSON
-# 无匹配 SSH 公钥时，返回纯 {"href":"https://lfs.example.com/your-org/your-repo"} 触发 HTTPS 登录
+Git LFS Client ──(1. 几十 KB Batch JSON)──▶ git-lfs-oss (Rust：鉴权 + 签名)
+               ◀──(2. OSS V4 预签名 URL)───┘
+               ══(3. 满速直连上传/下载，零中转)══▶ 阿里云 OSS (私有 Bucket)
 ```
 
 ---
 
-### 第 3 步：配置 Nginx 反代与 HTTPS
+## 2. 需要什么环境
 
-参考仓库内置的 [nginx/git-lfs-oss.conf.example](nginx/git-lfs-oss.conf.example)：
+开始前，只需准备好以下 4 项（部署、搬迁、验证全部可交给 AI Agent）：
 
-- 将你的域名（如 `lfs.example.com`）A 记录指向服务器公网 IP。
-- 使用 Certbot / Let's Encrypt 签发证书。
-- Nginx 反代 HTTP `8080` 端口即可（SSH `2222` 端口直接由容器映射提供），注意：
-  - 保留 `Authorization` 请求头（用于 GitHub PAT 与 SSH 短期 Token 鉴权）。
-  - 关闭响应缓存（`add_header Cache-Control "no-store" always;`）。
-  - 不要对外暴露 `/healthz`。
+| 准备项 | 最低要求 |
+| :--- | :--- |
+| **Linux 服务器** | 支持 Docker；建议与 OSS 同地域（服务端 `HEAD` 去重走阿里云内网免费且 ~2ms），128 MB 内存即可 |
+| **HTTPS 域名** | 已解析到服务器并可配置 Nginx 反代 `443 → 8080`（模板见 [nginx/git-lfs-oss.conf.example](nginx/git-lfs-oss.conf.example)） |
+| **阿里云 OSS** | 1 个**私有 Bucket** + 1 组**最小权限 RAM AccessKey**（仅 `GetObject` / `PutObject` / `ListObjects`，**严禁授予 `DeleteObject`**） |
+| **GitHub 权限** | 根据下方所选鉴权模式准备对应 GitHub Token |
 
----
+### 鉴权模式选型（三选一）
 
-### 第 4 步：迁移已有仓库的历史 LFS 对象（推荐先迁后切）
-
-在正式把 `.lfsconfig` 提交到团队仓库之前，请先把历史所有分支的 LFS 对象搬到 OSS，确保任何人切换历史提交都不会缺文件：
-
-```bash
-# 1. 在干净的克隆目录中拉全所有历史 LFS 对象
-git clone git@github.com:your-org/your-repo.git repo-migrate
-cd repo-migrate
-git lfs fetch --all
-
-# 2. 使用内置的高并发迁移器推送到阿里云 OSS（支持断点续传与 SHA-256 校验）
-git-lfs-oss migrate \
-  --owner your-org \
-  --repo your-repo \
-  --objects-dir .git/lfs/objects \
-  --concurrency 32
-```
-
-也可直接通过 Docker 运行迁移（无需本机安装 Rust）：
-
-```bash
-docker run --rm --env-file .env \
-  -v /path/to/repo/.git/lfs/objects:/objects:ro \
-  git-lfs-oss:latest migrate \
-  --owner your-org \
-  --repo your-repo \
-  --objects-dir /objects \
-  --concurrency 32
-```
+| 模式 | 适用场景 | 成员体验 | 服务端额外要求 |
+| :--- | :--- | :--- | :--- |
+| **私有库路径密钥 + 自动轮换（推荐）** | 私有仓库团队协作 | 仅走 443，**零配置、零弹窗**直接 `git pull`；GitHub 移出成员后自动换钥并同步全分支 `.lfsconfig` | 1 个有目标仓库读写权限的 GitHub Token（用于自动轮换） |
+| **纯 HTTPS（PAT）** | 公开 / 私有通用，不开 2222 端口 | 首次拉取填一次 GitHub 用户名 + PAT，系统 GCM 自动记住 | 无需服务端 GitHub Token |
+| **内建 SSH 自动复用** | 团队全员已配 GitHub SSH 密钥 | 复用 GitHub SSH 公钥免密拉取，无密钥自动回退 HTTPS 弹窗 | 放行 TCP `2222` + 1 个只读 Token（`read:org` + `repo`） |
 
 ---
 
-### 第 5 步：目标项目接入（其他项目一键复用）
+## 3. Agent 操作指引
 
-在你的 GitHub 仓库根目录新增 `.lfsconfig` 并提交：
+本仓库面向 AI Coding Agent 自动化落地设计：完整部署、迁移、验证与脱敏 SOP 均已写入 **[AGENTS.md](AGENTS.md)**，全量环境变量说明见 **[.env.example](.env.example)**。
 
-#### 模式 A（推荐，开启内建 SSH 时）：SSH 自动复用 + 无 SSH 自动回退 HTTPS
-```ini
-[lfs]
-    url = ssh://git@lfs.example.com:2222/your-org/your-repo
+### 给用户：复制下面提示词直接发给你的 Agent
+
+替换占位信息后发给 Cindy / Claude Code / Codex 等具备 SSH 与 Git 能力的 Agent 即可：
+
+```text
+请阅读 https://github.com/fpgames/git-lfs-oss 的 AGENTS.md 和 .env.example，帮我部署服务并将目标仓库的历史 LFS 迁移到阿里云 OSS：
+- 目标仓库：<owner/repo>（私有库，采用推荐的「路径密钥 + 离职自动轮换」模式）
+- 部署服务器：<SSH 主机别名或 IP>
+- LFS 域名：https://<lfs.example.com>
+- 阿里云 OSS：Bucket=<your-lfs-bucket>，Region=<cn-shanghai>（RAM AK/SK 与 GitHub Token 仅写入宿主机 0600 权限的 .env，严禁提交进任何仓库）
+要求：先完成服务健康检查、全量迁移历史 LFS 对象并核对 missing == 0，输出迁移前后拉取测速对比；经我确认后再提交目标仓库的 .lfsconfig。
 ```
-- `git-lfs` 自动通过 `git-lfs-authenticate` 换取 HTTPS 地址与短期会话 Token，随后大文件直接走阿里云 OSS 满速并发传输。
-- **有默认 SSH 密钥或 `ssh-agent` 的成员**：首次确认主机指纹后全程免密、无密码弹窗。
-- **没有 SSH 密钥的成员**：自动平滑回退到 HTTPS 弹窗，填一次 GitHub 用户名 + PAT 永久记住。
-- *(可选个人提速：若想跳过 `git-lfs` 探测 `git-lfs-transfer`，可在本地执行 `git config --global lfs.sshtransfer never`，注意不要写入仓库 `.lfsconfig`，否则 `git-lfs` 会忽略并打印安全警告。)*
 
-#### 模式 B（纯 HTTPS，无需开 2222 端口）：
-```ini
-[lfs]
-    url = https://lfs.example.com/your-org/your-repo
-```
-- 所有成员首次拉取/推送时填一次 GitHub 用户名 + GitHub PAT，由系统 Git Credential Manager 自动记住。
+### 给 Agent：标准执行顺序（详情见 [AGENTS.md](AGENTS.md)）
 
-#### 模式 C（私有仓库终极零配置：仓库级路径密钥，仅走 443 端口）：
-适合**私有仓库（Private Repo）**且希望全体成员（无论 SSH / HTTPS / GUI / 外网 / CI）只需 `git pull`、**零弹窗、零 SSH 配置、不开 2222 端口**的场景：
-
-1. 生成 64 位随机密钥并配置到服务端 `.env`：
-   ```env
-   REPO_PATH_TOKENS=your-org/your-private-repo:<64位随机hex密钥>
-   ```
-   *(支持 `owner/repo:ro:<secret>` 只读模式，以及同仓库配多个逗号分隔密钥做平滑轮换；并在 Nginx 对 `/k/` 关闭 `access_log`。)*
-2. 在**私有仓库**根目录写入 `.lfsconfig`：
-   ```ini
-   [lfs]
-       url = https://lfs.example.com/k/<64位随机hex密钥>/your-org/your-private-repo
-   ```
-- 仅拥有该私有仓库 GitHub 权限的成员能拉取到 `.lfsconfig`；服务端按 `owner/repo` 严格隔离并使用常数时间校验，同时自动脱敏服务端日志中的 `/k/[REDACTED]/...`。
-- **安全须知**：切勿将包含路径密钥的仓库转为公开（Public）；建议同时开启下方**离职自动轮换**，无需任何人工操作即可实现踢人后自动换钥与全分支同步。
-- **可选全自动离职轮换（无人值守）**：在 `.env` 追加：
-  ```env
-  AUTO_ROTATE_REPOS=your-org/your-private-repo
-  AUTO_ROTATE_GITHUB_TOKEN=REPLACE_WITH_REPO_WRITE_GITHUB_TOKEN
-  AUTO_ROTATE_INTERVAL_SECS=300
-  AUTO_ROTATE_GRACE_SECS=120
-  ```
-  开启后，服务端每 5 分钟检查一次仓库协作者列表（基线持久化在 `/data/path_token_rotation.json`）：
-  - **新增成员**：仅静默更新基线，不换钥、不发 Commit；
-  - **移出成员**：自动生成全新 64 位随机密钥 → 自动提交更新仓库全部分支的 `.lfsconfig` → 持久化新密钥并在 120 秒宽限期后彻底作废旧密钥（返回 `403`）。管理员只需在 GitHub 踢人，全程零手工运维。
-
-> **多项目复用**：同一个 `git-lfs-oss` 服务可直接服务 `ALLOWED_ORGS` 下的任意数量仓库，新项目只需添加各自对应的 `.lfsconfig`，无需重启服务。
+1. **先读规范**：阅读 [AGENTS.md](AGENTS.md) 与 [.env.example](.env.example)，严守脱敏边界（禁止任何真实密钥、域名、IP、Bucket 进仓库或日志）。
+2. **部署与自检**：在宿主机仓库外建 `0600` `.env` → `docker compose up -d --build` → 校验 `/healthz` 与 `git-lfs-oss verify-oss --write-test` → 按 [nginx/git-lfs-oss.conf.example](nginx/git-lfs-oss.conf.example) 配 HTTPS（对 `/k/` 关闭 `access_log`）。
+3. **基准测速与全量搬迁**：在临时目录测原 GitHub LFS 拉取速度 → `git clone --mirror` 拉全历史对象 → `git-lfs-oss migrate` 并发搬迁到 OSS 并对账确认 `missing == 0`。
+4. **端到端验证**：实测读写、越权拦截（401 / 403）、CI 拉取与迁移后速度，输出前后对比报告。
+5. **灰度切换**：用户确认后，再将 `.lfsconfig` 合并至目标仓库。
 
 ---
 
-## 环境变量说明
+## 参考与开发
 
-完整带注释模板见 [.env.example](.env.example)。核心项如下：
-
-| 变量名 | 必填 | 默认值 | 说明 |
-| :--- | :---: | :--- | :--- |
-| `LFS_BIND` | 否 | `0.0.0.0:8080` | HTTP 服务监听地址 |
-| `LFS_PUBLIC_URL` | 开启 SSH 时必填 | 空 | 公网 HTTPS 根地址（如 `https://lfs.example.com`） |
-| `LFS_SSH_BIND` | 否 | 空（关闭） | 内建 SSH 认证监听地址（如 `0.0.0.0:2222`） |
-| `LFS_SSH_HOST_KEY_PATH` | 否 | `/data/ssh_host_ed25519_key` | 持久化 Ed25519 Host Key 路径 |
-| `GITHUB_SSH_RESOLVER_TOKEN` | 开启 SSH 时必填 | 空 | 只读 GitHub Token（需 `read:org` + `repo` 读权限） |
-| `LFS_SSH_FALLBACK_HTTPS` | 否 | `true` | 无匹配 SSH 公钥时是否自动回退到 HTTPS 登录 |
-| `LFS_SSH_TOKEN_TTL_SECS` | 否 | `900` | SSH 认证签发的短期内部 Token 有效期（秒） |
-| `LFS_SSH_KEY_SYNC_INTERVAL_SECS` | 否 | `600` | 后台同步组织成员 SSH 公钥的间隔（秒） |
-| `LFS_TOKEN_SECRET` | 否 | 启动随机生成 | 短期内部 Token 的 HMAC-SHA256 签名密钥 |
-| `OSS_BUCKET` | **是** | - | 阿里云 OSS 私有 Bucket 名称 |
-| `OSS_REGION` | **是** | - | 地域 ID（**不带 `oss-` 前缀**，如 `cn-shanghai`） |
-| `OSS_ENDPOINT` | 否 | `https://oss-<region>.aliyuncs.com` | 返回给客户端预签名直连的公网 Endpoint |
-| `OSS_INTERNAL_ENDPOINT` | 否 | 空 | 服务端发 `HEAD`/`List` 用的阿里云内网 Endpoint |
-| `OSS_DOWNLOAD_BASE_URL` | 否 | 空 | 可选：下载预签名使用的自定义 CNAME / CDN 域名 |
-| `OSS_KEY_PREFIX` | 否 | `lfs` | OSS 对象键前缀 |
-| `OSS_ACCESS_KEY_ID` / `SECRET` | **是** | - | 最小权限 RAM 子账号 AccessKey |
-| `ALLOWED_ORGS` / `ALLOWED_REPOS` | 推荐 | 空 | 允许使用的 GitHub 组织 / 仓库白名单（逗号分隔） |
-| `REPO_PATH_TOKENS` | 否 | 空（关闭） | 可选：私有库零配置路径密钥（`owner/repo[:rw\|ro]:<secret>`，逗号分隔） |
-| `AUTO_ROTATE_REPOS` | 否 | 空（关闭） | 可选：监控协作者移出并自动轮换路径密钥与全分支 `.lfsconfig` 的私有仓库列表 |
-| `AUTO_ROTATE_GITHUB_TOKEN` | 开启自动轮换时 | 回退 `GITHUB_SSH_RESOLVER_TOKEN` | 用于读取协作者名单并更新 `.lfsconfig` 的 GitHub Token |
-| `AUTO_ROTATE_INTERVAL_SECS` | 否 | `300` | 检查协作者变更的轮询间隔（秒，60~86400） |
-| `AUTO_ROTATE_GRACE_SECS` | 否 | `120` | 全分支 `.lfsconfig` 同步完成后旧密钥的宽限时长（秒，之后返回 `403`） |
-| `AUTH_CACHE_TTL_SECS` | 否 | `600` | GitHub 权限校验缓存 TTL（秒） |
-| `LFS_DOWNLOAD_CHECK_EXISTS` | 否 | `false` | 下载前是否先发 OSS `HEAD` 检查（默认 `false` 最快） |
-
----
-
-## 本地开发与测试
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-cargo build --release
-```
-
-## 安全与最佳实践
-
-1. **绝不提交密钥**：`.env`、`*.env`、`*.pem`、`*.key` 已加入 `.gitignore` 与 `.dockerignore`，所有生产凭据与 Host Key 仅保存在宿主机 `0600` 文件或持久化 Docker 卷中。
-2. **最小权限 RAM 策略**：严禁授予 `oss:DeleteObject` 或主账号 AK。
-3. **只读 SSH Resolver Token**：`GITHUB_SSH_RESOLVER_TOKEN` 仅用于只读查询组织成员公钥和仓库协作者权限，不授予写权限。
-4. **SSH 回退安全边界**：当 `LFS_SSH_FALLBACK_HTTPS=true` 且客户端无匹配 SSH 密钥时，SSH 会话仅被允许执行单条 `git-lfs-authenticate` 并返回**不含任何 Token**的公开 HTTPS URL，严禁开 Shell、PTY、端口转发或其他任何命令，最终访问权限仍由 HTTPS 端严格校验 GitHub PAT。
-5. **始终配置 `ALLOWED_ORGS`**：公网部署时务必配置组织白名单，防止服务被外部仓库滥用。
-
-## License
-
-[MIT](LICENSE)
+- **配置模板 / 反代模板 / 完整 SOP 与排错**：[.env.example](.env.example) · [nginx/git-lfs-oss.conf.example](nginx/git-lfs-oss.conf.example) · [AGENTS.md](AGENTS.md)
+- **本地验证**：`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all-targets`
+- **License**：[MIT](LICENSE)

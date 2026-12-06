@@ -64,25 +64,56 @@ cargo test --all-targets
 
 当用户要求“为某个 GitHub 仓库部署/接入 `git-lfs-oss` 并完成迁移”时，按以下严格顺序执行：
 
+### 步骤 0：前置核对（阿里云 OSS 与 RAM 最小权限）
+- **OSS Bucket**：建议与部署服务器同地域（如 `cn-shanghai`），存储类型标准存储、本地冗余（LRS）、读写权限**私有**（保持阻止公共访问开启）、关闭版本控制。
+- **最小权限 RAM 策略**（严禁授予 `oss:DeleteObject` 或使用主账号 AK；`HeadObject` 已包含在 `oss:GetObject` 中）：
+  ```json
+  {
+    "Version": "1",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": ["oss:GetObject", "oss:PutObject", "oss:ListObjects"],
+        "Resource": [
+          "acs:oss:*:*:your-lfs-bucket",
+          "acs:oss:*:*:your-lfs-bucket/*"
+        ]
+      }
+    ]
+  }
+  ```
+
 ### 步骤 1：部署与健康检查
-1. 在目标宿主机创建权限 `0600` 的 `.env`（位于 Git 仓库外），填入真实 `OSS_*`、`ALLOWED_ORGS`、`LFS_PUBLIC_URL`；若启用 SSH 免密复用，追加 `LFS_SSH_BIND=0.0.0.0:2222`、`GITHUB_SSH_RESOLVER_TOKEN` 并挂载 `/data` 持久化 SSH Host Key，确认安全组放行 TCP `2222`。
-2. 启动容器并验证 `http://127.0.0.1:<port>/healthz` 返回 `200 OK`、容器内 `git-lfs-oss verify-oss --write-test` 通过。
-3. 配置 Nginx HTTPS 反代（参考 `nginx/git-lfs-oss.conf.example`）与自动续期 TLS 证书。
+1. 在目标宿主机创建权限 `0600` 的 `.env`（位于 Git 仓库外，参考 `.env.example`），填入真实 `OSS_*`、`ALLOWED_ORGS`、`LFS_PUBLIC_URL` 并持久化挂载 `/data` 卷：
+   - **私有库路径密钥 + 自动轮换（推荐）**：生成 64 位随机 hex 密钥填入 `REPO_PATH_TOKENS=your-org/your-repo:<64位hex>`；同时配置 `AUTO_ROTATE_REPOS=your-org/your-repo` 与具备目标仓库写权限的 `AUTO_ROTATE_GITHUB_TOKEN`，状态持久化在 `/data/path_token_rotation.json`（移出协作者时自动换钥并同步全分支 `.lfsconfig`，宽限期后废止旧密钥）。**严禁对公开仓库使用路径密钥模式。**
+   - **纯 HTTPS（PAT）**：无需额外配置，直接复用成员 GitHub PAT。
+   - **内建 SSH 自动复用**：配置 `LFS_SSH_BIND=0.0.0.0:2222`、`GITHUB_SSH_RESOLVER_TOKEN`（只读 `read:org` + `repo`），`/data` 持久化 SSH Host Key，并确认安全组放行 TCP `2222`。
+2. 启动容器（`docker compose up -d --build`）并验证 `http://127.0.0.1:<port>/healthz` 返回 `200 OK`、容器内 `git-lfs-oss verify-oss --write-test` 通过。
+3. 配置 Nginx HTTPS 反代（参考 `nginx/git-lfs-oss.conf.example`）与自动续期 TLS 证书：禁止对外暴露 `/healthz`，保留 `Authorization` 头，关闭缓存，并对 `/k/` 路由设置 `access_log off`。
 
 ### 步骤 2：迁移前基准测速
-- 在独立临时裸仓中实测原 GitHub LFS 拉取耗时与速率（不修改用户日常开发工作区）。
+- 在独立临时裸仓/干净克隆中实测原 GitHub LFS 拉取耗时与速率（不修改用户日常开发工作区）。
 
 ### 步骤 3：全量迁移历史 LFS 对象（先搬完，再切换）
-1. 通过 `git clone --mirror` 获取远端所有分支/Tag 全历史 LFS 对象清单（OID + 精确字节数）。
-2. 使用 `git-lfs-oss migrate` 并发搬运到 OSS（默认开启 SHA-256 校验），最后用 OSS `ListObjectsV2` 对账确认 `missing == 0`。
+1. 通过 `git clone --mirror`（或干净克隆执行 `git lfs fetch --all`）获取远端所有分支/Tag 的全历史 LFS 对象。
+2. 使用内置高并发迁移器并发搬运到 OSS（默认开启 SHA-256 校验与去重，可断点续传）：
+   ```bash
+   docker run --rm --env-file /path/to/.env \
+     -v /path/to/repo/.git/lfs/objects:/objects:ro \
+     git-lfs-oss:latest migrate \
+     --owner your-org --repo your-repo --objects-dir /objects --concurrency 32
+   ```
+3. 用 OSS `ListObjectsV2` 对账确认 `missing == 0`。
 
 ### 步骤 4：端到端验证与灰度切换
-1. 验证 **HTTPS 链路**：无凭据 `401`、错误 Token `401`、非白名单组织 `403`、合法 PAT 读写 `200`、上传去重 `HEAD` 跳过。
-2. 若启用 SSH，验证 **SSH 双链路**：
-   - 已登记 GitHub SSH 公钥 → `git-lfs-authenticate` 返回含短期 `Bearer lfs1.*` 的 JSON，`git lfs fetch` 零密码弹窗直连 OSS 满速拉取。
-   - 无 SSH 密钥 / 未登记公钥 → 静默进入回退模式返回纯 `{"href":"https://..."}`（无 Token），触发 `git-lfs` 标准 HTTPS `401` 弹窗认证。
-   - 非法命令（如 `ls` / shell）→ 严格拒绝。
-3. 交付迁移前后对比数据供用户验收；确认后再将 `.lfsconfig` 合并至目标仓库主分支及活跃分支。
+1. 按启用模式逐项验证：
+   - **路径密钥模式**：合法路径密钥读写 `200`、错误密钥或跨仓库路径 `403`、Nginx 与容器日志均无明文密钥泄露；若开启自动轮换，确认启动日志出现 `initialized auto-rotation baseline`。
+   - **HTTPS PAT 链路**：无凭据 `401`、错误 Token `401`、非白名单组织 `403`、合法 PAT 读写 `200`、上传去重 `HEAD` 跳过。
+   - **SSH 双链路（如启用）**：已登记 GitHub SSH 公钥零弹窗直连 OSS；无 SSH 公钥平滑回退纯 HTTPS `401` 弹窗；非法命令（如 `ls`/shell）严格拒绝。
+2. 实测迁移后同条件拉取速度，交付迁移前后对比数据供用户验收；确认后再按所选模式将 `.lfsconfig` 合并至目标仓库主分支及活跃分支：
+   - 路径密钥（推荐私有库）：`url = https://lfs.example.com/k/<64位hex>/your-org/your-repo`
+   - 纯 HTTPS：`url = https://lfs.example.com/your-org/your-repo`
+   - 内建 SSH：`url = ssh://git@lfs.example.com:2222/your-org/your-repo`
 
 ---
 
