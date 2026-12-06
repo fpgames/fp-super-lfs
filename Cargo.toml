@@ -23,7 +23,6 @@ moka = { version = "0.12", features = ["future"] }
 quick-xml = "0.37"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls", "stream"] }
-russh = { version = "0.54", default-features = false, features = ["ring", "rsa", "flate2"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"

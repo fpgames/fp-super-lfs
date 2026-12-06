@@ -1,6 +1,5 @@
 use crate::config::AuthConfig;
 use crate::error::AppError;
-use crate::token::TokenSigner;
 use anyhow::Context;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -38,7 +37,6 @@ struct DynamicRepoTokens {
 pub struct AuthService {
     config: Arc<AuthConfig>,
     http: Client,
-    token_signer: TokenSigner,
     /// Cache key: `<sha256(token)>:<owner>/<repo>` -> RepoAccess.
     /// Never stores raw tokens in memory keys.
     cache: Cache<String, RepoAccess>,
@@ -65,7 +63,7 @@ struct GitHubPermissions {
 }
 
 impl AuthService {
-    pub fn new(config: AuthConfig, token_signer: TokenSigner) -> anyhow::Result<Self> {
+    pub fn new(config: AuthConfig) -> anyhow::Result<Self> {
         let http = Client::builder()
             .pool_max_idle_per_host(32)
             .connect_timeout(Duration::from_secs(5))
@@ -82,7 +80,6 @@ impl AuthService {
         Ok(Self {
             config: Arc::new(config),
             http,
-            token_signer,
             cache,
             dynamic_path_tokens: Arc::new(RwLock::new(HashMap::new())),
         })
@@ -144,12 +141,6 @@ impl AuthService {
                 "missing credentials; provide your GitHub username and Personal Access Token",
             )
         })?;
-
-        if TokenSigner::is_internal_token(&token) {
-            let login = self.token_signer.verify(&token, owner, repo, op)?;
-            debug!(user = %login, owner, repo, op = ?op, "verified short-lived SSH session token");
-            return Ok(());
-        }
 
         if self.matches_static_write(&token) {
             return Ok(());
@@ -437,18 +428,15 @@ mod tests {
 
     #[test]
     fn allowlist_blocks_unlisted_orgs() {
-        let svc = AuthService::new(
-            AuthConfig {
-                github_api_base_url: "https://api.github.com".to_string(),
-                allowed_orgs: ["my-org".to_string()].into_iter().collect(),
-                allowed_repos: Default::default(),
-                cache_ttl_secs: 60,
-                static_read_tokens: vec![],
-                static_write_tokens: vec![],
-                repo_path_tokens: vec![],
-            },
-            TokenSigner::new(None),
-        )
+        let svc = AuthService::new(AuthConfig {
+            github_api_base_url: "https://api.github.com".to_string(),
+            allowed_orgs: ["my-org".to_string()].into_iter().collect(),
+            allowed_repos: Default::default(),
+            cache_ttl_secs: 60,
+            static_read_tokens: vec![],
+            static_write_tokens: vec![],
+            repo_path_tokens: vec![],
+        })
         .unwrap();
 
         assert!(svc.check_repo_allowed("My-Org", "demo").is_ok());
@@ -458,29 +446,26 @@ mod tests {
     #[test]
     fn path_token_is_scoped_to_repo_and_mode() {
         use crate::config::RepoPathToken;
-        let svc = AuthService::new(
-            AuthConfig {
-                github_api_base_url: "https://api.github.com".to_string(),
-                allowed_orgs: ["my-org".to_string()].into_iter().collect(),
-                allowed_repos: Default::default(),
-                cache_ttl_secs: 60,
-                static_read_tokens: vec![],
-                static_write_tokens: vec![],
-                repo_path_tokens: vec![
-                    RepoPathToken {
-                        repo_key: "my-org/private-a".to_string(),
-                        token: "secret_rw_token_0123456789".to_string(),
-                        allow_upload: true,
-                    },
-                    RepoPathToken {
-                        repo_key: "my-org/private-a".to_string(),
-                        token: "secret_ro_token_0123456789".to_string(),
-                        allow_upload: false,
-                    },
-                ],
-            },
-            TokenSigner::new(None),
-        )
+        let svc = AuthService::new(AuthConfig {
+            github_api_base_url: "https://api.github.com".to_string(),
+            allowed_orgs: ["my-org".to_string()].into_iter().collect(),
+            allowed_repos: Default::default(),
+            cache_ttl_secs: 60,
+            static_read_tokens: vec![],
+            static_write_tokens: vec![],
+            repo_path_tokens: vec![
+                RepoPathToken {
+                    repo_key: "my-org/private-a".to_string(),
+                    token: "secret_rw_token_0123456789".to_string(),
+                    allow_upload: true,
+                },
+                RepoPathToken {
+                    repo_key: "my-org/private-a".to_string(),
+                    token: "secret_ro_token_0123456789".to_string(),
+                    allow_upload: false,
+                },
+            ],
+        })
         .unwrap();
 
         assert!(svc

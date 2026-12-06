@@ -29,7 +29,7 @@ COPY --from=builder /build/target/release/git-lfs-oss /usr/local/bin/git-lfs-oss
 
 USER 10001:10001
 ENV LFS_BIND=0.0.0.0:8080
-EXPOSE 8080 2222
+EXPOSE 8080
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=6 \
     CMD ["/usr/local/bin/git-lfs-oss", "healthcheck"]

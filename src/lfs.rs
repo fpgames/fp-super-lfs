@@ -694,13 +694,10 @@ mod tests {
             oss_head_concurrency: 8,
             max_batch_objects: 100,
             max_object_size_bytes: 1024 * 1024,
-            token_secret: None,
-            ssh: None,
             auto_rotate: None,
         };
-        let signer = crate::token::TokenSigner::new(None);
         AppState {
-            auth: AuthService::new(cfg.auth.clone(), signer).unwrap(),
+            auth: AuthService::new(cfg.auth.clone()).unwrap(),
             oss: OssClient::new(oss_cfg, false).unwrap(),
             config: Arc::new(cfg),
         }

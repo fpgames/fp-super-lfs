@@ -779,7 +779,6 @@ mod tests {
     async fn end_to_end_auto_rotates_on_collaborator_removal_and_persists_across_restart() {
         use crate::auth::Operation;
         use crate::config::{AuthConfig, RepoPathToken};
-        use crate::token::TokenSigner;
         use axum::extract::{Query, State as AxumState};
         use axum::routing::get;
         use axum::{Json, Router};
@@ -903,7 +902,7 @@ mod tests {
                 allow_upload: true,
             }],
         };
-        let auth = AuthService::new(auth_cfg.clone(), TokenSigner::new(None)).unwrap();
+        let auth = AuthService::new(auth_cfg.clone()).unwrap();
         let mut bootstrap = BTreeMap::new();
         bootstrap.insert("example-org/demo".to_string(), bootstrap_tok.clone());
 
@@ -977,7 +976,7 @@ mod tests {
             .is_ok());
 
         // 4. Simulated container restart: loads persisted rotated token, rejects old .env bootstrap token
-        let auth2 = AuthService::new(auth_cfg, TokenSigner::new(None)).unwrap();
+        let auth2 = AuthService::new(auth_cfg).unwrap();
         let _rotator2 = RepoTokenRotator::new(
             format!("http://{addr}"),
             "https://lfs.example.com".to_string(),

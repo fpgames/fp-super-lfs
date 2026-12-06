@@ -6,8 +6,6 @@ use git_lfs_oss::lfs::{build_router, AppState};
 use git_lfs_oss::migrate::{run_migrate, MigrateOptions};
 use git_lfs_oss::oss::OssClient;
 use git_lfs_oss::rotate::RepoTokenRotator;
-use git_lfs_oss::ssh::{run_ssh_server, GitHubSshResolver, SshServerState};
-use git_lfs_oss::token::TokenSigner;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -153,9 +151,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
 
     let bind_addr = config.bind;
     let oss = OssClient::new(config.oss.clone(), true)?;
-    let token_signer = TokenSigner::new(config.token_secret.as_deref());
-    let auth = AuthService::new(config.auth.clone(), token_signer.clone())?;
-    let ssh_cfg_opt = config.ssh.clone();
+    let auth = AuthService::new(config.auth.clone())?;
     let auto_rotate_opt = config.auto_rotate.clone();
     let public_url_opt = config.public_url.clone();
 
@@ -192,7 +188,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
 
     let state = AppState {
         config: Arc::new(config),
-        auth: auth.clone(),
+        auth,
         oss,
     };
 
@@ -207,7 +203,6 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         region = %state.config.oss.region,
         internal_ops = state.config.oss.internal_endpoint.is_some(),
         download_check_exists = state.config.download_check_exists,
-        ssh_enabled = ssh_cfg_opt.is_some(),
         repo_path_tokens = state.config.auth.repo_path_tokens.len(),
         auto_rotate_repos = auto_rotate_count,
         allowed_orgs = ?state.config.auth.allowed_orgs,
@@ -224,48 +219,13 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         rotator.spawn_background_loop(shutdown_rx.clone());
     }
 
-    let mut http_rx = shutdown_rx.clone();
-    let http_fut = async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = http_rx.changed().await;
-            })
-            .await
-            .context("HTTP server error")
-    };
-
-    if let Some(ssh_cfg) = ssh_cfg_opt {
-        let public_url = public_url_opt
-            .context("LFS_PUBLIC_URL must be configured when LFS_SSH_BIND is enabled")?;
-        let resolver = Arc::new(GitHubSshResolver::new(
-            state.config.auth.github_api_base_url.clone(),
-            ssh_cfg.github_resolver_token.clone(),
-            state.config.auth.allowed_orgs.clone(),
-            state.config.auth.allowed_repos.clone(),
-            ssh_cfg.extra_users.clone(),
-            state.config.auth.cache_ttl_secs,
-            ssh_cfg.key_sync_interval_secs,
-        )?);
-        resolver.spawn_background_sync();
-
-        let ssh_state = SshServerState {
-            public_url,
-            fallback_https: ssh_cfg.fallback_https,
-            token_ttl_secs: ssh_cfg.token_ttl_secs,
-            auth_service: auth,
-            token_signer,
-            resolver,
-        };
-
-        let mut ssh_rx = shutdown_rx;
-        let ssh_fut = run_ssh_server(ssh_cfg, ssh_state, async move {
-            let _ = ssh_rx.changed().await;
-        });
-
-        tokio::try_join!(http_fut, ssh_fut)?;
-    } else {
-        http_fut.await?;
-    }
+    let mut http_rx = shutdown_rx;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = http_rx.changed().await;
+        })
+        .await
+        .context("HTTP server error")?;
 
     info!("git-lfs-oss server shut down cleanly");
     Ok(())
