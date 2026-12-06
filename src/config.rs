@@ -552,10 +552,10 @@ pub fn resolve_oss_auth_source(
 
     match mode.as_str() {
         "static" => {
-            let access_key_id = ak_id
-                .context("OSS_ACCESS_KEY_ID is required when OSS_AUTH_MODE=static")?;
-            let access_key_secret = ak_secret
-                .context("OSS_ACCESS_KEY_SECRET is required when OSS_AUTH_MODE=static")?;
+            let access_key_id =
+                ak_id.context("OSS_ACCESS_KEY_ID is required when OSS_AUTH_MODE=static")?;
+            let access_key_secret =
+                ak_secret.context("OSS_ACCESS_KEY_SECRET is required when OSS_AUTH_MODE=static")?;
             Ok(OssAuthSource::Static(StaticOssCredentials {
                 access_key_id,
                 access_key_secret,
@@ -593,7 +593,9 @@ pub fn resolve_oss_auth_source(
                 }))
             }
         }
-        other => bail!("invalid OSS_AUTH_MODE '{other}'; expected 'auto', 'static', or 'ecs_ram_role'"),
+        other => bail!(
+            "invalid OSS_AUTH_MODE '{other}'; expected 'auto', 'static', or 'ecs_ram_role'"
+        ),
     }
 }
 

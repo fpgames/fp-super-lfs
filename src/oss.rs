@@ -131,7 +131,8 @@ impl OssClient {
         if remaining <= 0 {
             bail!("STS credentials expired before presigning URL");
         }
-        Ok(requested.min(remaining as u64).max(1))
+        let max_ttl = (remaining as u64).max(1);
+        Ok(requested.clamp(1, max_ttl))
     }
 
     pub async fn resolve_credentials(&self) -> Result<OssCredentials> {
