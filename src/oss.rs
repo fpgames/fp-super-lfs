@@ -4,18 +4,21 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hmac::{Hmac, Mac};
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use reqwest::{Body, Client, Method, StatusCode};
+use reqwest::{redirect::Policy, Body, Client, Method, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 use tracing::{debug, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
+
+const STS_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+const STS_MIN_REMAINING_SECS: i64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct OssCredentials {
@@ -35,6 +38,29 @@ pub struct PresignedAction {
 struct CredentialCache {
     active: Option<OssCredentials>,
     discovered_role: Option<String>,
+    last_refresh_attempt: Option<Instant>,
+}
+
+impl CredentialCache {
+    fn reusable_active(&self, margin: ChronoDuration) -> Option<OssCredentials> {
+        let active = self.active.as_ref()?;
+        let exp = active.expiration?;
+        let now = Utc::now();
+        if now + margin < exp {
+            return Some(active.clone());
+        }
+        // Avoid hammering ECS IMDS on every object in a batch when metadata has not
+        // yet rotated the STS token (or transiently failed) while the cached token
+        // still has comfortable remaining lifetime.
+        if now + ChronoDuration::seconds(STS_MIN_REMAINING_SECS) < exp
+            && self
+                .last_refresh_attempt
+                .is_some_and(|t| t.elapsed() < STS_REFRESH_COOLDOWN)
+        {
+            return Some(active.clone());
+        }
+        None
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +107,7 @@ impl OssClient {
             .context("failed to build OSS HTTP client")?;
         let imds_http = Client::builder()
             .no_proxy()
+            .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
             .user_agent(concat!("git-lfs-oss/", env!("CARGO_PKG_VERSION")))
@@ -147,32 +174,21 @@ impl OssClient {
                 let margin = ChronoDuration::seconds(self.sts_refresh_margin_secs());
                 {
                     let guard = self.cred_cache.read().expect("cred_cache lock poisoned");
-                    if let Some(active) = &guard.active {
-                        if active
-                            .expiration
-                            .map(|exp| Utc::now() + margin < exp)
-                            .unwrap_or(false)
-                        {
-                            return Ok(active.clone());
-                        }
+                    if let Some(active) = guard.reusable_active(margin) {
+                        return Ok(active);
                     }
                 }
 
                 let _refresh_guard = self.refresh_lock.lock().await;
                 let cached_role = {
                     let guard = self.cred_cache.read().expect("cred_cache lock poisoned");
-                    if let Some(active) = &guard.active {
-                        if active
-                            .expiration
-                            .map(|exp| Utc::now() + margin < exp)
-                            .unwrap_or(false)
-                        {
-                            return Ok(active.clone());
-                        }
+                    if let Some(active) = guard.reusable_active(margin) {
+                        return Ok(active);
                     }
                     guard.discovered_role.clone()
                 };
 
+                let attempt_at = Instant::now();
                 match self
                     .fetch_ecs_sts_credentials(cfg, cached_role.as_deref())
                     .await
@@ -181,14 +197,17 @@ impl OssClient {
                         let mut guard = self.cred_cache.write().expect("cred_cache lock poisoned");
                         guard.discovered_role = Some(role_name);
                         guard.active = Some(creds.clone());
+                        guard.last_refresh_attempt = Some(attempt_at);
                         Ok(creds)
                     }
                     Err(err) => {
                         let fallback = {
-                            let guard = self.cred_cache.read().expect("cred_cache lock poisoned");
+                            let mut guard =
+                                self.cred_cache.write().expect("cred_cache lock poisoned");
+                            guard.last_refresh_attempt = Some(attempt_at);
                             guard.active.as_ref().and_then(|c| {
                                 let exp = c.expiration?;
-                                (Utc::now() + ChronoDuration::seconds(60) < exp)
+                                (Utc::now() + ChronoDuration::seconds(STS_MIN_REMAINING_SECS) < exp)
                                     .then(|| c.clone())
                             })
                         };
@@ -204,6 +223,47 @@ impl OssClient {
                     }
                 }
             }
+        }
+    }
+
+    async fn discover_ecs_ram_role(&self, base: &str, imds_token: Option<&str>) -> Result<String> {
+        let mut req = self
+            .imds_http
+            .get(format!("{base}/latest/meta-data/ram/security-credentials/"));
+        if let Some(tok) = imds_token {
+            req = req.header("X-aliyun-ecs-metadata-token", tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .context("failed to query ECS RAM role list from metadata service")?;
+        if !resp.status().is_success() {
+            bail!(
+                "ECS metadata RAM role discovery failed with status {} (is a RAM role attached to this instance?)",
+                resp.status()
+            );
+        }
+        let body = resp
+            .text()
+            .await
+            .context("failed to read ECS RAM role list from metadata service")?;
+        let roles: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        match roles.as_slice() {
+            [] => bail!("no RAM role is attached to this ECS instance"),
+            [single] => {
+                if single.contains('/') || single.chars().any(char::is_whitespace) {
+                    bail!("unexpected RAM role name from ECS metadata: '{single}'");
+                }
+                Ok((*single).to_string())
+            }
+            _ => bail!(
+                "multiple RAM roles returned by ECS metadata ({}); set OSS_ECS_RAM_ROLE explicitly",
+                roles.join(", ")
+            ),
         }
     }
 
@@ -252,65 +312,40 @@ impl OssClient {
             }
             Err(e) => {
                 return Err(e).context(
-                    "failed to reach Alibaba Cloud ECS metadata service for IMDSv2 token",
+                    "failed to reach Alibaba Cloud ECS metadata service for IMDSv2 token \
+                     (if not running on Alibaba Cloud ECS, set OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET; \
+                     if running in Docker bridge mode with IMDSv2 enforced, ensure ECS HttpPutResponseHopLimit >= 2)",
                 );
             }
         };
 
-        let role_name = if let Some(explicit) = &cfg.role_name {
-            explicit.clone()
+        let (mut role_name, used_cached_role) = if let Some(explicit) = &cfg.role_name {
+            (explicit.clone(), false)
         } else if let Some(cached) = cached_role {
-            cached.to_string()
+            (cached.to_string(), true)
         } else {
-            let mut req = self
-                .imds_http
-                .get(format!("{base}/latest/meta-data/ram/security-credentials/"));
-            if let Some(tok) = &imds_token {
-                req = req.header("X-aliyun-ecs-metadata-token", tok);
-            }
-            let resp = req
-                .send()
-                .await
-                .context("failed to query ECS RAM role list from metadata service")?;
-            if !resp.status().is_success() {
-                bail!(
-                    "ECS metadata RAM role discovery failed with status {} (is a RAM role attached to this instance?)",
-                    resp.status()
-                );
-            }
-            let body = resp
-                .text()
-                .await
-                .context("failed to read ECS RAM role list from metadata service")?;
-            let roles: Vec<&str> = body
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect();
-            match roles.as_slice() {
-                [] => bail!("no RAM role is attached to this ECS instance"),
-                [single] => {
-                    if single.contains('/') || single.chars().any(char::is_whitespace) {
-                        bail!("unexpected RAM role name from ECS metadata: '{single}'");
-                    }
-                    (*single).to_string()
-                }
-                _ => bail!(
-                    "multiple RAM roles returned by ECS metadata ({}); set OSS_ECS_RAM_ROLE explicitly",
-                    roles.join(", ")
-                ),
-            }
+            (
+                self.discover_ecs_ram_role(base, imds_token.as_deref())
+                    .await?,
+                false,
+            )
         };
 
-        let mut req = self.imds_http.get(format!(
-            "{base}/latest/meta-data/ram/security-credentials/{role_name}"
-        ));
-        if let Some(tok) = &imds_token {
-            req = req.header("X-aliyun-ecs-metadata-token", tok);
+        let mut resp = self
+            .request_ecs_role_credentials(base, &role_name, imds_token.as_deref())
+            .await?;
+        if resp.status() == StatusCode::NOT_FOUND && cfg.role_name.is_none() && used_cached_role {
+            warn!(
+                role = %role_name,
+                "cached ECS RAM role returned 404 from metadata service; re-discovering attached RAM role"
+            );
+            role_name = self
+                .discover_ecs_ram_role(base, imds_token.as_deref())
+                .await?;
+            resp = self
+                .request_ecs_role_credentials(base, &role_name, imds_token.as_deref())
+                .await?;
         }
-        let resp = req.send().await.with_context(|| {
-            format!("failed to fetch STS credentials for ECS RAM role '{role_name}'")
-        })?;
         if !resp.status().is_success() {
             bail!(
                 "ECS metadata returned status {} for RAM role '{role_name}'",
@@ -361,6 +396,24 @@ impl OssClient {
                 expiration: Some(expiration),
             },
         ))
+    }
+
+    async fn request_ecs_role_credentials(
+        &self,
+        base: &str,
+        role_name: &str,
+        imds_token: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let encoded_role = uri_encode_component(role_name);
+        let mut req = self.imds_http.get(format!(
+            "{base}/latest/meta-data/ram/security-credentials/{encoded_role}"
+        ));
+        if let Some(tok) = imds_token {
+            req = req.header("X-aliyun-ecs-metadata-token", tok);
+        }
+        req.send().await.with_context(|| {
+            format!("failed to fetch STS credentials for ECS RAM role '{role_name}'")
+        })
     }
 
     /// Generate an Alibaba Cloud OSS V4 (`OSS4-HMAC-SHA256`) presigned GET URL
@@ -537,11 +590,8 @@ impl OssClient {
         let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
         let string_to_sign = format!("OSS4-HMAC-SHA256\n{iso_date}\n{scope}\n{canonical_hash}");
 
-        let signing_key = derive_v4_signing_key(
-            &creds.access_key_secret,
-            &date_stamp,
-            &self.config.region,
-        );
+        let signing_key =
+            derive_v4_signing_key(&creds.access_key_secret, &date_stamp, &self.config.region);
         let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
 
         let clean_req_path = request_path.trim_start_matches('/');
@@ -1066,6 +1116,20 @@ mod tests {
         assert!(first.href.contains("x-oss-security-token=TOK1"));
         assert!(first.expires_in <= 600);
 
+        // Within the refresh cooldown window, still-valid credentials are reused without
+        // hammering the metadata service on every object in a batch.
+        let cached = client
+            .presign_download("lfs/org/repo/objects/01/23/0123")
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cached.href.contains("x-oss-security-token=TOK1"));
+
+        // Once the cooldown elapses, near-expiry credentials proactively refresh.
+        {
+            let mut guard = client.cred_cache.write().unwrap();
+            guard.last_refresh_attempt = None;
+        }
         let second = client
             .presign_download("lfs/org/repo/objects/01/23/0123")
             .await
@@ -1073,6 +1137,56 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(second.href.contains("x-oss-security-token=TOK2"));
         assert_eq!(second.expires_in, 900);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ecs_ram_role_rediscovers_role_when_cached_role_returns_404() {
+        let app = Router::new()
+            .route(
+                "/latest/meta-data/ram/security-credentials/",
+                get(|| async { "new-lfs-role\n" }),
+            )
+            .route(
+                "/latest/meta-data/ram/security-credentials/new-lfs-role",
+                get(|| async {
+                    let exp = (Utc::now() + ChronoDuration::seconds(7200))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string();
+                    format!(
+                        r#"{{"AccessKeyId":"STS.NEWAK","AccessKeySecret":"NEWSEC","SecurityToken":"NEWTOK","Expiration":"{exp}","Code":"Success"}}"#
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = sample_config();
+        cfg.auth = OssAuthSource::EcsRamRole(EcsRamRoleConfig {
+            role_name: None,
+            metadata_base_url: format!("http://{addr}"),
+        });
+
+        let client = OssClient::new(cfg, false).unwrap();
+        {
+            let mut guard = client.cred_cache.write().unwrap();
+            guard.discovered_role = Some("old-removed-role".to_string());
+        }
+
+        let signed = client
+            .presign_download("lfs/org/repo/objects/01/23/0123")
+            .await
+            .unwrap();
+        assert!(signed.href.contains("x-oss-security-token=NEWTOK"));
+        assert_eq!(
+            client.cred_cache.read().unwrap().discovered_role.as_deref(),
+            Some("new-lfs-role")
+        );
 
         server.abort();
     }

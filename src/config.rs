@@ -536,7 +536,8 @@ fn parse_owner_repo_list_for(raw: &str, env_name: &str) -> Result<Vec<(String, S
 
 fn parse_metadata_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let url = Url::parse(trimmed).with_context(|| format!("invalid OSS_ECS_METADATA_URL: {raw}"))?;
+    let url =
+        Url::parse(trimmed).with_context(|| format!("invalid OSS_ECS_METADATA_URL: {raw}"))?;
     let scheme = url.scheme().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         bail!("OSS_ECS_METADATA_URL scheme must be http or https, got: {scheme}");
@@ -546,6 +547,9 @@ fn parse_metadata_base_url(raw: &str) -> Result<String> {
     }
     if !url.path().is_empty() && url.path() != "/" {
         bail!("OSS_ECS_METADATA_URL must not include a path: {raw}");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("OSS_ECS_METADATA_URL must not include a query or fragment: {raw}");
     }
     Ok(trimmed.to_string())
 }
@@ -623,9 +627,9 @@ pub fn resolve_oss_auth_source(
                 }))
             }
         }
-        other => bail!(
-            "invalid OSS_AUTH_MODE '{other}'; expected 'auto', 'static', or 'ecs_ram_role'"
-        ),
+        other => {
+            bail!("invalid OSS_AUTH_MODE '{other}'; expected 'auto', 'static', or 'ecs_ram_role'")
+        }
     }
 }
 
@@ -657,7 +661,6 @@ pub fn validate_public_read_conflicts(
         }
     }
     Ok(())
-}
 }
 
 fn is_valid_bucket_name(name: &str) -> bool {
@@ -827,6 +830,8 @@ mod tests {
         );
         assert!(parse_metadata_base_url("ftp://100.100.100.200").is_err());
         assert!(parse_metadata_base_url("http://100.100.100.200/extra").is_err());
+        assert!(parse_metadata_base_url("http://100.100.100.200?foo=bar").is_err());
+        assert!(parse_metadata_base_url("http://100.100.100.200#frag").is_err());
     }
 
     #[test]
