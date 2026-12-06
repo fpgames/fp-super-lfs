@@ -6,7 +6,7 @@
 
 ## 1. 仓库定位与架构边界
 
-`git-lfs-oss` 是一个**公开开源（Public）**的通用 Git LFS Batch API 服务端、内建 SSH 认证器与迁移工具，基于 Rust (`tokio` + `axum` + `russh` + `rustls`) 构建，后端对接阿里云 OSS（V4 `OSS4-HMAC-SHA256` 预签名直传）。
+`fp-super-lfs`（CLI 二进制与默认容器名 `git-lfs-oss`）是一个**公开开源（Public）**的通用 Git LFS Batch API 服务端、内建 SSH 认证器与迁移工具，基于 Rust (`tokio` + `axum` + `russh` + `rustls`) 构建，后端对接阿里云 OSS（V4 `OSS4-HMAC-SHA256` 预签名直传）。
 
 核心不变量：
 - **数据面零中转**：服务端只处理 JSON 元数据与鉴权，绝不代理二进制大文件流。
@@ -62,7 +62,7 @@ cargo test --all-targets
 
 ## 4. Agent 自动化部署与新项目接入 SOP
 
-当用户要求“为某个 GitHub 仓库部署/接入 `git-lfs-oss` 并完成迁移”时，按以下严格顺序执行：
+当用户要求“为某个 GitHub 仓库部署/接入 `fp-super-lfs` 并完成迁移”时，按以下严格顺序执行：
 
 ### 步骤 0：前置核对（阿里云 OSS 与 RAM 最小权限）
 - **OSS Bucket**：建议与部署服务器同地域（如 `cn-shanghai`），存储类型标准存储、本地冗余（LRS）、读写权限**私有**（保持阻止公共访问开启）、关闭版本控制。

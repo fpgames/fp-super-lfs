@@ -1,4 +1,4 @@
-# git-lfs-oss
+# fp-super-lfs
 
 **代码留在 GitHub，Git LFS 大文件直连你自己的阿里云 OSS —— 国内拉取提速 12 倍，彻底停掉 GitHub LFS 流量包，私有库成员零配置 `git pull`。**
 
@@ -10,7 +10,7 @@
 
 *测试基准：真实生产仓库（约 50,000 个 LFS 对象 / 20.8 GB），国内网络、同条件冷缓存、原生 `git lfs fetch`（默认 8 并发）。*
 
-| 对比维度 | 传统 GitHub LFS | `git-lfs-oss`（阿里云 OSS） | 实际差距 |
+| 对比维度 | 传统 GitHub LFS | `fp-super-lfs`（阿里云 OSS） | 实际差距 |
 | :--- | :--- | :--- | :--- |
 | **大文件拉取**（27 文件 / 87 MB） | `81.9s` / `1.06 MB/s` | **`5.2s` / `16.82 MB/s`** | **快 15.8×** |
 | **密集小文件拉取**（897 文件 / 126 MB） | `108.3s` / `1.16 MB/s` | **`10.4s` / `12.13 MB/s`** | **快 10.4×** |
@@ -29,7 +29,7 @@
 - **开箱迁移 + 多仓复用**：内置高并发校验迁移器（`migrate`，自动去重 + SHA-256 校验），一套部署即可同时服务整个组织下的多个仓库。
 
 ```text
-Git LFS Client ──(1. 几十 KB Batch JSON)──▶ git-lfs-oss (Rust：鉴权 + 签名)
+Git LFS Client ──(1. 几十 KB Batch JSON)──▶ fp-super-lfs (Rust：鉴权 + 签名)
                ◀──(2. OSS V4 预签名 URL)───┘
                ══(3. 满速直连上传/下载，零中转)══▶ 阿里云 OSS (私有 Bucket)
 ```
@@ -66,7 +66,7 @@ Git LFS Client ──(1. 几十 KB Batch JSON)──▶ git-lfs-oss (Rust：鉴�
 替换占位信息后发给 Cindy / Claude Code / Codex 等具备 SSH 与 Git 能力的 Agent 即可：
 
 ```text
-请阅读 https://github.com/fpgames/git-lfs-oss 的 AGENTS.md 和 .env.example，帮我部署服务并将目标仓库的历史 LFS 迁移到阿里云 OSS：
+请阅读 https://github.com/fpgames/fp-super-lfs 的 AGENTS.md 和 .env.example，帮我部署服务并将目标仓库的历史 LFS 迁移到阿里云 OSS：
 - 目标仓库：<owner/repo>（私有库，采用推荐的「路径密钥 + 离职自动轮换」模式）
 - 部署服务器：<SSH 主机别名或 IP>
 - LFS 域名：https://<lfs.example.com>

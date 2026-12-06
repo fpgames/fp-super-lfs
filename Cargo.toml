@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.80"
 description = "High-performance Git LFS Batch API server and migrator backed by Alibaba Cloud OSS with GitHub permission verification"
 license = "MIT"
-repository = "https://github.com/fpgames/git-lfs-oss"
+repository = "https://github.com/fpgames/fp-super-lfs"
 keywords = ["git-lfs", "oss", "aliyun", "github", "storage"]
 categories = ["command-line-utilities", "web-programming::http-server"]
 
