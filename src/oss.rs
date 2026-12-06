@@ -1,23 +1,61 @@
-use crate::config::{EndpointSpec, OssConfig};
+use crate::config::{EcsRamRoleConfig, EndpointSpec, OssAuthSource, OssConfig};
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hmac::{Hmac, Mac};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::{Body, Client, Method, StatusCode};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::fs::File;
+use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
+use tracing::{debug, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone)]
+pub struct OssCredentials {
+    pub access_key_id: String,
+    pub access_key_secret: String,
+    pub security_token: Option<String>,
+    pub expiration: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresignedAction {
+    pub href: String,
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Default)]
+struct CredentialCache {
+    active: Option<OssCredentials>,
+    discovered_role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct EcsRamCredentialsResponse {
+    access_key_id: String,
+    access_key_secret: String,
+    security_token: String,
+    expiration: String,
+    #[serde(default)]
+    code: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct OssClient {
     config: OssConfig,
     http: Client,
+    imds_http: Client,
     use_internal_for_ops: bool,
+    cred_cache: Arc<RwLock<CredentialCache>>,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,15 +79,30 @@ impl OssClient {
             .user_agent(concat!("git-lfs-oss/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("failed to build OSS HTTP client")?;
+        let imds_http = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .user_agent(concat!("git-lfs-oss/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("failed to build ECS metadata HTTP client")?;
         Ok(Self {
             config,
             http,
+            imds_http,
             use_internal_for_ops,
+            cred_cache: Arc::new(RwLock::new(CredentialCache::default())),
+            refresh_lock: Arc::new(Mutex::new(())),
         })
     }
 
     pub fn config(&self) -> &OssConfig {
         &self.config
+    }
+
+    /// Eagerly verify/fetch credentials on startup so missing ECS RAM roles fail fast.
+    pub async fn warm_credentials(&self) -> Result<()> {
+        self.resolve_credentials().await.map(|_| ())
     }
 
     fn ops_endpoint(&self) -> &EndpointSpec {
@@ -63,11 +116,259 @@ impl OssClient {
         }
     }
 
+    fn sts_refresh_margin_secs(&self) -> i64 {
+        self.config
+            .presign_expires_secs
+            .saturating_add(300)
+            .min(3600) as i64
+    }
+
+    fn effective_expires_secs(&self, creds: &OssCredentials, requested: u64) -> Result<u64> {
+        let Some(exp) = creds.expiration else {
+            return Ok(requested);
+        };
+        let remaining = (exp - Utc::now()).num_seconds();
+        if remaining <= 0 {
+            bail!("STS credentials expired before presigning URL");
+        }
+        Ok(requested.min(remaining as u64).max(1))
+    }
+
+    pub async fn resolve_credentials(&self) -> Result<OssCredentials> {
+        match &self.config.auth {
+            OssAuthSource::Static(s) => Ok(OssCredentials {
+                access_key_id: s.access_key_id.clone(),
+                access_key_secret: s.access_key_secret.clone(),
+                security_token: s.security_token.clone(),
+                expiration: None,
+            }),
+            OssAuthSource::EcsRamRole(cfg) => {
+                let margin = ChronoDuration::seconds(self.sts_refresh_margin_secs());
+                {
+                    let guard = self.cred_cache.read().expect("cred_cache lock poisoned");
+                    if let Some(active) = &guard.active {
+                        if active
+                            .expiration
+                            .map(|exp| Utc::now() + margin < exp)
+                            .unwrap_or(false)
+                        {
+                            return Ok(active.clone());
+                        }
+                    }
+                }
+
+                let _refresh_guard = self.refresh_lock.lock().await;
+                let cached_role = {
+                    let guard = self.cred_cache.read().expect("cred_cache lock poisoned");
+                    if let Some(active) = &guard.active {
+                        if active
+                            .expiration
+                            .map(|exp| Utc::now() + margin < exp)
+                            .unwrap_or(false)
+                        {
+                            return Ok(active.clone());
+                        }
+                    }
+                    guard.discovered_role.clone()
+                };
+
+                match self
+                    .fetch_ecs_sts_credentials(cfg, cached_role.as_deref())
+                    .await
+                {
+                    Ok((role_name, creds)) => {
+                        let mut guard = self.cred_cache.write().expect("cred_cache lock poisoned");
+                        guard.discovered_role = Some(role_name);
+                        guard.active = Some(creds.clone());
+                        Ok(creds)
+                    }
+                    Err(err) => {
+                        let fallback = {
+                            let guard = self.cred_cache.read().expect("cred_cache lock poisoned");
+                            guard.active.as_ref().and_then(|c| {
+                                let exp = c.expiration?;
+                                (Utc::now() + ChronoDuration::seconds(60) < exp)
+                                    .then(|| c.clone())
+                            })
+                        };
+                        if let Some(still_valid) = fallback {
+                            warn!(
+                                error = %err,
+                                "failed to refresh ECS RAM role STS credentials; using still-valid cached credentials"
+                            );
+                            Ok(still_valid)
+                        } else {
+                            Err(err)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn fetch_ecs_sts_credentials(
+        &self,
+        cfg: &EcsRamRoleConfig,
+        cached_role: Option<&str>,
+    ) -> Result<(String, OssCredentials)> {
+        let base = cfg.metadata_base_url.trim_end_matches('/');
+
+        let imds_token = match self
+            .imds_http
+            .put(format!("{base}/latest/api/token"))
+            .header("X-aliyun-ecs-metadata-token-ttl-seconds", "300")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let tok = resp
+                    .text()
+                    .await
+                    .context("failed to read ECS IMDSv2 token response")?;
+                let trimmed = tok.trim();
+                if trimmed.is_empty() {
+                    bail!("ECS IMDSv2 token endpoint returned an empty token");
+                }
+                Some(trimmed.to_string())
+            }
+            Ok(resp)
+                if matches!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                ) =>
+            {
+                debug!(
+                    status = %resp.status(),
+                    "ECS IMDSv2 token endpoint unavailable; falling back to IMDSv1"
+                );
+                None
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                bail!("ECS IMDSv2 token request failed with status {status}");
+            }
+            Err(e) => {
+                return Err(e).context(
+                    "failed to reach Alibaba Cloud ECS metadata service for IMDSv2 token",
+                );
+            }
+        };
+
+        let role_name = if let Some(explicit) = &cfg.role_name {
+            explicit.clone()
+        } else if let Some(cached) = cached_role {
+            cached.to_string()
+        } else {
+            let mut req = self
+                .imds_http
+                .get(format!("{base}/latest/meta-data/ram/security-credentials/"));
+            if let Some(tok) = &imds_token {
+                req = req.header("X-aliyun-ecs-metadata-token", tok);
+            }
+            let resp = req
+                .send()
+                .await
+                .context("failed to query ECS RAM role list from metadata service")?;
+            if !resp.status().is_success() {
+                bail!(
+                    "ECS metadata RAM role discovery failed with status {} (is a RAM role attached to this instance?)",
+                    resp.status()
+                );
+            }
+            let body = resp
+                .text()
+                .await
+                .context("failed to read ECS RAM role list from metadata service")?;
+            let roles: Vec<&str> = body
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            match roles.as_slice() {
+                [] => bail!("no RAM role is attached to this ECS instance"),
+                [single] => {
+                    if single.contains('/') || single.chars().any(char::is_whitespace) {
+                        bail!("unexpected RAM role name from ECS metadata: '{single}'");
+                    }
+                    (*single).to_string()
+                }
+                _ => bail!(
+                    "multiple RAM roles returned by ECS metadata ({}); set OSS_ECS_RAM_ROLE explicitly",
+                    roles.join(", ")
+                ),
+            }
+        };
+
+        let mut req = self.imds_http.get(format!(
+            "{base}/latest/meta-data/ram/security-credentials/{role_name}"
+        ));
+        if let Some(tok) = &imds_token {
+            req = req.header("X-aliyun-ecs-metadata-token", tok);
+        }
+        let resp = req.send().await.with_context(|| {
+            format!("failed to fetch STS credentials for ECS RAM role '{role_name}'")
+        })?;
+        if !resp.status().is_success() {
+            bail!(
+                "ECS metadata returned status {} for RAM role '{role_name}'",
+                resp.status()
+            );
+        }
+
+        let payload: EcsRamCredentialsResponse = resp
+            .json()
+            .await
+            .context("failed to parse ECS RAM role STS credentials JSON")?;
+        if let Some(code) = &payload.code {
+            if !code.eq_ignore_ascii_case("Success") {
+                bail!("ECS RAM role STS metadata returned non-success Code: {code}");
+            }
+        }
+        let access_key_id = payload.access_key_id.trim().to_string();
+        let access_key_secret = payload.access_key_secret.trim().to_string();
+        let security_token = payload.security_token.trim().to_string();
+        if access_key_id.is_empty() || access_key_secret.is_empty() || security_token.is_empty() {
+            bail!("ECS RAM role STS response contained empty credential fields");
+        }
+
+        let expiration = DateTime::parse_from_rfc3339(payload.expiration.trim())
+            .with_context(|| {
+                format!(
+                    "invalid STS Expiration timestamp from ECS metadata: '{}'",
+                    payload.expiration
+                )
+            })?
+            .with_timezone(&Utc);
+        if expiration <= Utc::now() {
+            bail!("ECS metadata returned already-expired STS credentials ({expiration})");
+        }
+
+        info!(
+            role = %role_name,
+            expiration = %expiration,
+            "refreshed Alibaba Cloud ECS RAM role STS credentials"
+        );
+
+        Ok((
+            role_name,
+            OssCredentials {
+                access_key_id,
+                access_key_secret,
+                security_token: Some(security_token),
+                expiration: Some(expiration),
+            },
+        ))
+    }
+
     /// Generate an Alibaba Cloud OSS V4 (`OSS4-HMAC-SHA256`) presigned GET URL
     /// for Git LFS clients to download directly from OSS (or a custom CNAME/CDN domain).
-    pub fn presign_download(&self, object_key: &str) -> String {
+    pub async fn presign_download(&self, object_key: &str) -> Result<PresignedAction> {
+        let creds = self.resolve_credentials().await?;
+        let expires_in = self.effective_expires_secs(&creds, self.config.presign_expires_secs)?;
         let now = Utc::now();
-        if let Some(custom) = &self.config.download_base_url {
+        let href = if let Some(custom) = &self.config.download_base_url {
             let clean_key = object_key.trim_start_matches('/');
             let full_path = if custom.base_path.is_empty() {
                 clean_key.to_string()
@@ -75,6 +376,7 @@ impl OssClient {
                 format!("{}/{clean_key}", custom.base_path)
             };
             self.presign_v4_raw(
+                &creds,
                 "GET",
                 &custom.scheme,
                 &custom.host,
@@ -82,13 +384,14 @@ impl OssClient {
                 &full_path,
                 &[],
                 None,
-                self.config.presign_expires_secs,
+                expires_in,
                 now,
             )
         } else {
             let ep = &self.config.endpoint;
             let host = ep.virtual_host(&self.config.bucket);
             self.presign_v4_raw(
+                &creds,
                 "GET",
                 &ep.scheme,
                 &host,
@@ -96,21 +399,25 @@ impl OssClient {
                 object_key,
                 &[],
                 None,
-                self.config.presign_expires_secs,
+                expires_in,
                 now,
             )
-        }
+        };
+        Ok(PresignedAction { href, expires_in })
     }
 
     /// Generate an Alibaba Cloud OSS V4 presigned PUT URL for direct client uploads.
     /// Alibaba Cloud OSS V4 automatically includes `content-type` in CanonicalHeaders
     /// whenever the client sends a `Content-Type` header, so we sign with
     /// `application/octet-stream` and instruct Git LFS clients via `actions.upload.header`.
-    pub fn presign_upload(&self, object_key: &str) -> String {
+    pub async fn presign_upload(&self, object_key: &str) -> Result<PresignedAction> {
+        let creds = self.resolve_credentials().await?;
+        let expires_in = self.effective_expires_secs(&creds, self.config.presign_expires_secs)?;
         let now = Utc::now();
         let ep = &self.config.endpoint;
         let host = ep.virtual_host(&self.config.bucket);
-        self.presign_v4_raw(
+        let href = self.presign_v4_raw(
+            &creds,
             "PUT",
             &ep.scheme,
             &host,
@@ -118,24 +425,28 @@ impl OssClient {
             object_key,
             &[],
             Some("application/octet-stream"),
-            self.config.presign_expires_secs,
+            expires_in,
             now,
-        )
+        );
+        Ok(PresignedAction { href, expires_in })
     }
 
     /// Presign an operation against the server-side ops endpoint (internal when enabled).
-    pub fn presign_ops(
+    pub async fn presign_ops(
         &self,
         method: &str,
         object_key: &str,
         extra_query: &[(&str, &str)],
         content_type: Option<&str>,
         expires_secs: u64,
-    ) -> String {
+    ) -> Result<String> {
+        let creds = self.resolve_credentials().await?;
+        let effective_expires = self.effective_expires_secs(&creds, expires_secs)?;
         let now = Utc::now();
         let ep = self.ops_endpoint();
         let host = ep.virtual_host(&self.config.bucket);
-        self.presign_v4_raw(
+        Ok(self.presign_v4_raw(
+            &creds,
             method,
             &ep.scheme,
             &host,
@@ -143,14 +454,15 @@ impl OssClient {
             object_key,
             extra_query,
             content_type,
-            expires_secs,
+            effective_expires,
             now,
-        )
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn presign_v4_raw(
         &self,
+        creds: &OssCredentials,
         method: &str,
         scheme: &str,
         host: &str,
@@ -164,7 +476,7 @@ impl OssClient {
         let date_stamp = now.format("%Y%m%d").to_string();
         let iso_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let scope = format!("{date_stamp}/{}/oss/aliyun_v4_request", self.config.region);
-        let credential = format!("{}/{scope}", self.config.access_key_id);
+        let credential = format!("{}/{scope}", creds.access_key_id);
         let expires_str = expires_secs.to_string();
         let host_lower = host.to_ascii_lowercase();
 
@@ -176,7 +488,7 @@ impl OssClient {
             format!("/{}/{encoded_canonical_key}", self.config.bucket)
         };
 
-        let mut query_pairs: Vec<(String, String)> = Vec::with_capacity(extra_query.len() + 5);
+        let mut query_pairs: Vec<(String, String)> = Vec::with_capacity(extra_query.len() + 6);
         for (k, v) in extra_query {
             query_pairs.push((uri_encode_component(k), uri_encode_component(v)));
         }
@@ -187,6 +499,12 @@ impl OssClient {
         ));
         query_pairs.push(("x-oss-date".to_string(), iso_date.clone()));
         query_pairs.push(("x-oss-expires".to_string(), expires_str));
+        if let Some(security_token) = &creds.security_token {
+            query_pairs.push((
+                "x-oss-security-token".to_string(),
+                uri_encode_component(security_token),
+            ));
+        }
         query_pairs.push((
             "x-oss-signature-version".to_string(),
             "OSS4-HMAC-SHA256".to_string(),
@@ -219,7 +537,7 @@ impl OssClient {
         let string_to_sign = format!("OSS4-HMAC-SHA256\n{iso_date}\n{scope}\n{canonical_hash}");
 
         let signing_key = derive_v4_signing_key(
-            &self.config.access_key_secret,
+            &creds.access_key_secret,
             &date_stamp,
             &self.config.region,
         );
@@ -234,7 +552,7 @@ impl OssClient {
 
     /// Check whether an object exists in OSS and return its size (`Content-Length`).
     pub async fn head_object(&self, object_key: &str) -> Result<Option<ObjectMeta>> {
-        let url = self.presign_ops("HEAD", object_key, &[], None, 300);
+        let url = self.presign_ops("HEAD", object_key, &[], None, 300).await?;
         let resp = self
             .http
             .request(Method::HEAD, &url)
@@ -262,13 +580,15 @@ impl OssClient {
     /// Upload in-memory bytes via V4 presigned PUT.
     pub async fn put_bytes(&self, object_key: &str, data: Vec<u8>) -> Result<()> {
         let len = data.len() as u64;
-        let url = self.presign_ops(
-            "PUT",
-            object_key,
-            &[],
-            Some("application/octet-stream"),
-            900,
-        );
+        let url = self
+            .presign_ops(
+                "PUT",
+                object_key,
+                &[],
+                Some("application/octet-stream"),
+                900,
+            )
+            .await?;
         let resp = self
             .http
             .request(Method::PUT, &url)
@@ -300,13 +620,15 @@ impl OssClient {
         let stream = ReaderStream::with_capacity(file, 256 * 1024);
         let body = Body::wrap_stream(stream);
 
-        let url = self.presign_ops(
-            "PUT",
-            object_key,
-            &[],
-            Some("application/octet-stream"),
-            3600,
-        );
+        let url = self
+            .presign_ops(
+                "PUT",
+                object_key,
+                &[],
+                Some("application/octet-stream"),
+                3600,
+            )
+            .await?;
         let resp = self
             .http
             .request(Method::PUT, &url)
@@ -327,7 +649,7 @@ impl OssClient {
 
     /// Download bytes from OSS via V4 presigned GET (used for verification/testing).
     pub async fn get_bytes(&self, object_key: &str) -> Result<Vec<u8>> {
-        let url = self.presign_ops("GET", object_key, &[], None, 300);
+        let url = self.presign_ops("GET", object_key, &[], None, 300).await?;
         let resp = self
             .http
             .request(Method::GET, &url)
@@ -354,7 +676,7 @@ impl OssClient {
             query.push(("continuation-token", tok));
         }
 
-        let url = self.presign_ops("GET", "", &query, None, 300);
+        let url = self.presign_ops("GET", "", &query, None, 300).await?;
         let resp = self
             .http
             .request(Method::GET, &url)
@@ -512,8 +834,23 @@ fn parse_list_v2_xml(xml: &str) -> Result<ListPage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::EndpointSpec;
+    use crate::config::{EndpointSpec, StaticOssCredentials};
+    use axum::extract::State as AxumState;
+    use axum::http::HeaderMap as AxumHeaderMap;
+    use axum::routing::{get, put};
+    use axum::Router;
     use chrono::TimeZone;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    fn sample_static_creds(security_token: Option<&str>) -> OssCredentials {
+        OssCredentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            access_key_secret: "SECRETKEYEXAMPLE".to_string(),
+            security_token: security_token.map(ToString::to_string),
+            expiration: None,
+        }
+    }
 
     fn sample_config() -> OssConfig {
         OssConfig {
@@ -523,8 +860,11 @@ mod tests {
             internal_endpoint: None,
             download_base_url: None,
             key_prefix: "lfs".to_string(),
-            access_key_id: "AKIDEXAMPLE".to_string(),
-            access_key_secret: "SECRETKEYEXAMPLE".to_string(),
+            auth: OssAuthSource::Static(StaticOssCredentials {
+                access_key_id: "AKIDEXAMPLE".to_string(),
+                access_key_secret: "SECRETKEYEXAMPLE".to_string(),
+                security_token: None,
+            }),
             presign_expires_secs: 900,
         }
     }
@@ -532,8 +872,10 @@ mod tests {
     #[test]
     fn presign_v4_url_is_deterministic_and_well_formed() {
         let client = OssClient::new(sample_config(), false).unwrap();
+        let creds = sample_static_creds(None);
         let fixed_time = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
         let url = client.presign_v4_raw(
+            &creds,
             "GET",
             "https",
             "example-bucket.oss-cn-shanghai.aliyuncs.com",
@@ -554,10 +896,184 @@ mod tests {
         ));
         assert!(url.contains("x-oss-date=20260102T030405Z"));
         assert!(url.contains("x-oss-expires=900"));
+        assert!(!url.contains("x-oss-security-token"));
         assert!(url.contains("x-oss-signature-version=OSS4-HMAC-SHA256"));
         assert!(url.contains("&x-oss-signature="));
         let sig = url.rsplit("x-oss-signature=").next().unwrap();
         assert_eq!(sig.len(), 64);
+    }
+
+    #[test]
+    fn presign_v4_url_includes_encoded_security_token_for_sts() {
+        let client = OssClient::new(sample_config(), false).unwrap();
+        let creds = sample_static_creds(Some("STS+tok/en=="));
+        let fixed_time = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let url = client.presign_v4_raw(
+            &creds,
+            "PUT",
+            "https",
+            "example-bucket.oss-accelerate.aliyuncs.com",
+            "lfs/org/repo/objects/ab/cd/abcd",
+            "lfs/org/repo/objects/ab/cd/abcd",
+            &[],
+            Some("application/octet-stream"),
+            900,
+            fixed_time,
+        );
+
+        assert!(url.contains("x-oss-security-token=STS%2Btok%2Fen%3D%3D"));
+        let expires_idx = url.find("x-oss-expires=").unwrap();
+        let token_idx = url.find("x-oss-security-token=").unwrap();
+        let ver_idx = url.find("x-oss-signature-version=").unwrap();
+        assert!(expires_idx < token_idx && token_idx < ver_idx);
+    }
+
+    #[derive(Clone)]
+    struct MockImdsState {
+        calls: Arc<AtomicUsize>,
+        ttl_secs: i64,
+    }
+
+    #[tokio::test]
+    async fn ecs_ram_role_imds_v2_discovers_role_caches_and_presigns_with_sts() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = MockImdsState {
+            calls: Arc::clone(&calls),
+            ttl_secs: 21_600,
+        };
+
+        let app = Router::new()
+            .route(
+                "/latest/api/token",
+                put(|headers: AxumHeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("X-aliyun-ecs-metadata-token-ttl-seconds")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("300")
+                    );
+                    "imds-v2-token"
+                }),
+            )
+            .route(
+                "/latest/meta-data/ram/security-credentials/",
+                get(|headers: AxumHeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("X-aliyun-ecs-metadata-token")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("imds-v2-token")
+                    );
+                    "example-lfs-role\n"
+                }),
+            )
+            .route(
+                "/latest/meta-data/ram/security-credentials/example-lfs-role",
+                get(|AxumState(st): AxumState<MockImdsState>, headers: AxumHeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("X-aliyun-ecs-metadata-token")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("imds-v2-token")
+                    );
+                    let n = st.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let exp = (Utc::now() + ChronoDuration::seconds(st.ttl_secs))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string();
+                    format!(
+                        r#"{{"AccessKeyId":"STS.AKID{n}","AccessKeySecret":"STSSEC{n}","SecurityToken":"STSTOK{n}","Expiration":"{exp}","Code":"Success"}}"#
+                    )
+                }),
+            )
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = sample_config();
+        cfg.auth = OssAuthSource::EcsRamRole(EcsRamRoleConfig {
+            role_name: None,
+            metadata_base_url: format!("http://{addr}"),
+        });
+
+        let client = OssClient::new(cfg, false).unwrap();
+        client.warm_credentials().await.unwrap();
+        let dl1 = client
+            .presign_download("lfs/org/repo/objects/01/23/0123")
+            .await
+            .unwrap();
+        let up1 = client
+            .presign_upload("lfs/org/repo/objects/01/23/0123")
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dl1.expires_in, 900);
+        assert_eq!(up1.expires_in, 900);
+        assert!(dl1.href.contains("x-oss-security-token=STSTOK1"));
+        assert!(up1.href.contains("x-oss-security-token=STSTOK1"));
+        assert!(dl1.href.contains("x-oss-credential=STS.AKID1%2F"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ecs_ram_role_refreshes_near_expiry_with_imdsv1_fallback() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = MockImdsState {
+            calls: Arc::clone(&calls),
+            ttl_secs: 600,
+        };
+
+        let app = Router::new()
+            .route(
+                "/latest/meta-data/ram/security-credentials/example-lfs-role",
+                get(|AxumState(st): AxumState<MockImdsState>| async move {
+                    let n = st.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    // First token is inside refresh margin (600s < 1200s); second is long-lived.
+                    let ttl = if n == 1 { st.ttl_secs } else { 7200 };
+                    let exp = (Utc::now() + ChronoDuration::seconds(ttl))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string();
+                    format!(
+                        r#"{{"AccessKeyId":"STS.AK{n}","AccessKeySecret":"SEC{n}","SecurityToken":"TOK{n}","Expiration":"{exp}","Code":"Success"}}"#
+                    )
+                }),
+            )
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = sample_config();
+        cfg.auth = OssAuthSource::EcsRamRole(EcsRamRoleConfig {
+            role_name: Some("example-lfs-role".to_string()),
+            metadata_base_url: format!("http://{addr}"),
+        });
+
+        let client = OssClient::new(cfg, false).unwrap();
+        let first = client
+            .presign_download("lfs/org/repo/objects/01/23/0123")
+            .await
+            .unwrap();
+        assert!(first.href.contains("x-oss-security-token=TOK1"));
+        assert!(first.expires_in <= 600);
+
+        let second = client
+            .presign_download("lfs/org/repo/objects/01/23/0123")
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(second.href.contains("x-oss-security-token=TOK2"));
+        assert_eq!(second.expires_in, 900);
+
+        server.abort();
     }
 
     #[test]
