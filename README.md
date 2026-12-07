@@ -14,7 +14,7 @@
 
 - **阿里云 ECS 实例 RAM 角色（零静态 AK/SK）**：部署在阿里云 ECS 时，默认（`OSS_AUTH_MODE=auto`）通过 IMDSv2 自动获取并刷新 STS 临时凭据，在 OSS V4 预签名中携带 `x-oss-security-token`，宿主机 `.env` 无需存放长期 AK/SK；非 ECS 环境继续支持最小权限 RAM AK/SK。
 - **私有库路径密钥 + 离职自动轮换**：团队成员无需额外配置直接 `git pull / push`（仅走 443 端口），协作者移出后自动生成新密钥并同步全分支 `.lfsconfig`。
-- **公开库匿名只读下载（`PUBLIC_READ_REPOS`）**：公开仓库可显式放行匿名 `download`（外部用户零配置 `git clone`），`upload` 与 `/locks/verify` 仍强制校验 GitHub `push` 权限。
+- **公开库匿名只读下载 + Fork PR 安全暂存转正（`PUBLIC_READ_REPOS` / `PUBLIC_FORK_STAGING_REPOS`）**：公开仓库可显式放行匿名 `download`（外部用户零配置 `git clone`）；开启 `PUBLIC_FORK_STAGING_REPOS` 后，无写权限的外部 Fork 贡献者可将 PR 中的 LFS 资源上传到按人隔离的 `_staging/` 暂存区（配额限流、不污染正式库、匿名下载不可见），维护者可本地预览并在 Approve / 合并 PR 时由 `/staging/promote` 流式校验 SHA-256 后自动转正入库。
 
 ## 需要准备什么环境
 

@@ -6,6 +6,7 @@ use git_lfs_oss::lfs::{build_router, AppState};
 use git_lfs_oss::migrate::{run_migrate, MigrateOptions};
 use git_lfs_oss::oss::OssClient;
 use git_lfs_oss::rotate::RepoTokenRotator;
+use git_lfs_oss::staging::StagingQuotaTracker;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -194,10 +195,16 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         .map(|c| c.pr_mode.as_str())
         .unwrap_or("disabled");
 
+    let staging_quota = StagingQuotaTracker::new(
+        config.auth.fork_staging.max_daily_bytes,
+        config.auth.fork_staging.max_daily_objects,
+    );
+
     let state = AppState {
         config: Arc::new(config),
         auth,
         oss,
+        staging_quota,
     };
 
     let app = build_router(state.clone());
@@ -213,6 +220,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         internal_ops = state.config.oss.internal_endpoint.is_some(),
         download_check_exists = state.config.download_check_exists,
         public_read_repos = state.config.auth.public_read_repos.len(),
+        public_fork_staging_repos = state.config.auth.fork_staging.repos.len(),
         repo_path_tokens = state.config.auth.repo_path_tokens.len(),
         auto_rotate_repos = auto_rotate_count,
         auto_rotate_pr_mode,

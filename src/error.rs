@@ -21,6 +21,9 @@ pub enum AppError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("upstream error: {0}")]
     Upstream(String),
 
@@ -49,6 +52,7 @@ impl IntoResponse for AppError {
             AppError::NotFound(message) => (StatusCode::NOT_FOUND, message, false),
             AppError::Unprocessable(message) => (StatusCode::UNPROCESSABLE_ENTITY, message, false),
             AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message, false),
+            AppError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message, false),
             AppError::Upstream(message) => (StatusCode::BAD_GATEWAY, message, false),
             AppError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message, false),
         };

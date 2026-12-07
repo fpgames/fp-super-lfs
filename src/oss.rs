@@ -1,6 +1,7 @@
 use crate::config::{EcsRamRoleConfig, EndpointSpec, OssAuthSource, OssConfig};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures::StreamExt;
 use hmac::{Hmac, Mac};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -89,6 +90,14 @@ pub struct ObjectMeta {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyDigestResult {
+    Ok,
+    NotFound,
+    SizeMismatch { actual: u64 },
+    Sha256Mismatch { actual_oid: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct ListPage {
     pub objects: Vec<(String, u64)>,
@@ -130,6 +139,12 @@ impl OssClient {
     /// Eagerly verify/fetch credentials on startup so missing ECS RAM roles fail fast.
     pub async fn warm_credentials(&self) -> Result<()> {
         self.resolve_credentials().await.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_http_client(mut self, http: Client) -> Self {
+        self.http = http;
+        self
     }
 
     fn ops_endpoint(&self) -> &EndpointSpec {
@@ -716,6 +731,194 @@ impl OssClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
+    /// Stream an object from OSS (using the internal VPC ops endpoint when configured)
+    /// and verify both its exact byte size and SHA-256 digest in constant memory.
+    pub async fn verify_object_sha256(
+        &self,
+        object_key: &str,
+        expected_oid: &str,
+        expected_size: u64,
+    ) -> Result<VerifyDigestResult> {
+        let url = self.presign_ops("GET", object_key, &[], None, 300).await?;
+        let resp = self
+            .http
+            .request(Method::GET, &url)
+            .send()
+            .await
+            .context("OSS GET stream request failed")?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(VerifyDigestResult::NotFound);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("OSS GET stream failed with status {status}: {text}");
+        }
+
+        if let Some(cl) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if cl != expected_size {
+                return Ok(VerifyDigestResult::SizeMismatch { actual: cl });
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        let mut total_bytes: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.context("error reading OSS object stream")?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if total_bytes > expected_size {
+                return Ok(VerifyDigestResult::SizeMismatch {
+                    actual: total_bytes,
+                });
+            }
+            hasher.update(&bytes);
+        }
+
+        if total_bytes != expected_size {
+            return Ok(VerifyDigestResult::SizeMismatch {
+                actual: total_bytes,
+            });
+        }
+
+        let actual_oid = hex::encode(hasher.finalize());
+        if !actual_oid.eq_ignore_ascii_case(expected_oid) {
+            return Ok(VerifyDigestResult::Sha256Mismatch { actual_oid });
+        }
+
+        Ok(VerifyDigestResult::Ok)
+    }
+
+    /// Server-side OSS CopyObject within the same bucket using OSS4-HMAC-SHA256 header signing.
+    pub async fn copy_object(&self, source_key: &str, dest_key: &str) -> Result<()> {
+        let creds = self.resolve_credentials().await?;
+        let now = Utc::now();
+        let ep = self.ops_endpoint();
+        let host = ep.virtual_host(&self.config.bucket);
+
+        let clean_src = source_key.trim_start_matches('/');
+        let encoded_src = uri_encode_path(clean_src);
+        let copy_source_value = format!("/{}/{encoded_src}", self.config.bucket);
+
+        let clean_dest = dest_key.trim_start_matches('/');
+        let encoded_dest = uri_encode_path(clean_dest);
+
+        let extra_x_oss = vec![("x-oss-copy-source", copy_source_value.as_str())];
+        let (iso_date, auth_header) =
+            self.sign_v4_header_raw(&creds, "PUT", &host, clean_dest, &extra_x_oss, now);
+
+        let url = format!("{}://{host}/{encoded_dest}", ep.scheme);
+        let mut req = self
+            .http
+            .request(Method::PUT, &url)
+            .header(reqwest::header::CONTENT_LENGTH, 0_u64)
+            .header("x-oss-content-sha256", "UNSIGNED-PAYLOAD")
+            .header("x-oss-copy-source", &copy_source_value)
+            .header("x-oss-date", &iso_date)
+            .header(reqwest::header::AUTHORIZATION, &auth_header);
+        if let Some(st) = &creds.security_token {
+            req = req.header("x-oss-security-token", st);
+        }
+
+        let resp = req.send().await.context("OSS CopyObject request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("OSS CopyObject failed with status {status}: {text}");
+        }
+        Ok(())
+    }
+
+    /// Delete an object in OSS via V4 presigned DELETE. Treats 404 as already deleted.
+    pub async fn delete_object(&self, object_key: &str) -> Result<()> {
+        let url = self
+            .presign_ops("DELETE", object_key, &[], None, 300)
+            .await?;
+        let resp = self
+            .http
+            .request(Method::DELETE, &url)
+            .send()
+            .await
+            .context("OSS DELETE request failed")?;
+
+        if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        bail!("OSS DELETE failed with status {status}: {text}");
+    }
+
+    /// Build an OSS V4 `Authorization: OSS4-HMAC-SHA256 ...` header for server-side requests
+    /// that require signed `x-oss-*` headers (such as `x-oss-copy-source`).
+    pub fn sign_v4_header_raw(
+        &self,
+        creds: &OssCredentials,
+        method: &str,
+        host: &str,
+        canonical_key: &str,
+        extra_x_oss_headers: &[(&str, &str)],
+        now: DateTime<Utc>,
+    ) -> (String, String) {
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let iso_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let scope = format!("{date_stamp}/{}/oss/aliyun_v4_request", self.config.region);
+        let host_lower = host.to_ascii_lowercase();
+
+        let clean_canonical_key = canonical_key.trim_start_matches('/');
+        let encoded_canonical_key = uri_encode_path(clean_canonical_key);
+        let canonical_uri = if encoded_canonical_key.is_empty() {
+            format!("/{}/", self.config.bucket)
+        } else {
+            format!("/{}/{encoded_canonical_key}", self.config.bucket)
+        };
+
+        let mut canon_headers: Vec<(String, String)> =
+            Vec::with_capacity(extra_x_oss_headers.len() + 4);
+        canon_headers.push(("host".to_string(), host_lower));
+        canon_headers.push((
+            "x-oss-content-sha256".to_string(),
+            "UNSIGNED-PAYLOAD".to_string(),
+        ));
+        canon_headers.push(("x-oss-date".to_string(), iso_date.clone()));
+        if let Some(st) = &creds.security_token {
+            canon_headers.push(("x-oss-security-token".to_string(), st.trim().to_string()));
+        }
+        for (k, v) in extra_x_oss_headers {
+            canon_headers.push((k.to_ascii_lowercase(), v.trim().to_string()));
+        }
+        canon_headers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut canonical_headers = String::new();
+        for (k, v) in &canon_headers {
+            canonical_headers.push_str(k);
+            canonical_headers.push(':');
+            canonical_headers.push_str(v);
+            canonical_headers.push('\n');
+        }
+
+        let canonical_request =
+            format!("{method}\n{canonical_uri}\n\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD");
+        let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+        let string_to_sign = format!("OSS4-HMAC-SHA256\n{iso_date}\n{scope}\n{canonical_hash}");
+
+        let signing_key =
+            derive_v4_signing_key(&creds.access_key_secret, &date_stamp, &self.config.region);
+        let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+
+        let auth = format!(
+            "OSS4-HMAC-SHA256 Credential={}/{scope},AdditionalHeaders=host,Signature={signature}",
+            creds.access_key_id
+        );
+        (iso_date, auth)
+    }
+
     /// List one page of objects under a prefix using OSS ListObjectsV2.
     pub async fn list_objects_v2(
         &self,
@@ -1220,5 +1423,166 @@ mod tests {
             ("lfs/org/repo/objects/12/34/1234".to_string(), 1024)
         );
         assert_eq!(page.next_continuation_token.as_deref(), Some("tok-123"));
+    }
+
+    #[test]
+    fn sign_v4_header_raw_formats_authorization_deterministically() {
+        let client = OssClient::new(sample_config(), false).unwrap();
+        let creds = sample_static_creds(Some("STS.TOK"));
+        let fixed_time = Utc.with_ymd_and_hms(2026, 2, 3, 4, 5, 6).unwrap();
+
+        let (iso_date, auth) = client.sign_v4_header_raw(
+            &creds,
+            "PUT",
+            "example-bucket.oss-cn-shanghai.aliyuncs.com",
+            "lfs/org/repo/objects/ab/cd/abcd",
+            &[(
+                "x-oss-copy-source",
+                "/example-bucket/lfs/_staging/org/repo/ab/cd/abcd/42",
+            )],
+            fixed_time,
+        );
+
+        assert_eq!(iso_date, "20260203T040506Z");
+        assert!(auth.starts_with(
+            "OSS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260203/cn-shanghai/oss/aliyun_v4_request,AdditionalHeaders=host,Signature="
+        ));
+        let sig = auth.rsplit("Signature=").next().unwrap();
+        assert_eq!(sig.len(), 64);
+        assert!(sig.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn verify_copy_and_delete_round_trip_against_mock_oss() {
+        use std::sync::Mutex;
+
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let payload = b"hello fork staging payload".to_vec();
+        let oid = hex::encode(Sha256::digest(&payload));
+        let src_key = format!(
+            "lfs/_staging/org/repo/{}/{}/{oid}/42",
+            &oid[0..2],
+            &oid[2..4]
+        );
+        let dst_key = format!("lfs/org/repo/objects/{}/{}/{oid}", &oid[0..2], &oid[2..4]);
+        store
+            .lock()
+            .unwrap()
+            .insert(src_key.clone(), payload.clone());
+
+        let app = Router::new().route(
+            "/{*path}",
+            get({
+                let store = Arc::clone(&store);
+                move |axum::extract::Path(path): axum::extract::Path<String>| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        match store.lock().unwrap().get(&path).cloned() {
+                            Some(bytes) => (StatusCode::OK, bytes),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    }
+                }
+            })
+            .put({
+                let store = Arc::clone(&store);
+                move |axum::extract::Path(path): axum::extract::Path<String>,
+                      headers: AxumHeaderMap| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let auth = headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        assert!(auth.starts_with("OSS4-HMAC-SHA256 Credential="));
+                        let copy_src = headers
+                            .get("x-oss-copy-source")
+                            .and_then(|v| v.to_str().ok())
+                            .expect("missing x-oss-copy-source");
+                        let src_path = copy_src
+                            .strip_prefix("/example-bucket/")
+                            .expect("copy source must start with /<bucket>/");
+                        let mut map = store.lock().unwrap();
+                        let Some(data) = map.get(src_path).cloned() else {
+                            return StatusCode::NOT_FOUND;
+                        };
+                        map.insert(path, data);
+                        StatusCode::OK
+                    }
+                }
+            })
+            .delete({
+                let store = Arc::clone(&store);
+                move |axum::extract::Path(path): axum::extract::Path<String>| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        store.lock().unwrap().remove(&path);
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = sample_config();
+        cfg.endpoint =
+            EndpointSpec::parse(&format!("http://oss-test.local:{}", addr.port())).unwrap();
+        let http = Client::builder()
+            .resolve("example-bucket.oss-test.local", addr)
+            .build()
+            .unwrap();
+        let client = OssClient::new(cfg, false).unwrap().with_http_client(http);
+
+        // Valid digest
+        assert_eq!(
+            client
+                .verify_object_sha256(&src_key, &oid, payload.len() as u64)
+                .await
+                .unwrap(),
+            VerifyDigestResult::Ok
+        );
+        // Wrong size
+        assert_eq!(
+            client
+                .verify_object_sha256(&src_key, &oid, (payload.len() + 1) as u64)
+                .await
+                .unwrap(),
+            VerifyDigestResult::SizeMismatch {
+                actual: payload.len() as u64
+            }
+        );
+        // Wrong SHA-256
+        assert_eq!(
+            client
+                .verify_object_sha256(&src_key, &"0".repeat(64), payload.len() as u64)
+                .await
+                .unwrap(),
+            VerifyDigestResult::Sha256Mismatch {
+                actual_oid: oid.clone()
+            }
+        );
+        // Missing object
+        assert_eq!(
+            client
+                .verify_object_sha256("lfs/_staging/missing", &oid, 1)
+                .await
+                .unwrap(),
+            VerifyDigestResult::NotFound
+        );
+
+        // Copy staging -> production and delete staging
+        client.copy_object(&src_key, &dst_key).await.unwrap();
+        assert_eq!(store.lock().unwrap().get(&dst_key), Some(&payload));
+        client.delete_object(&src_key).await.unwrap();
+        assert!(!store.lock().unwrap().contains_key(&src_key));
+        // Deleting again (404) is idempotent
+        client.delete_object(&src_key).await.unwrap();
+
+        server.abort();
     }
 }

@@ -68,6 +68,42 @@ pub struct RepoPathToken {
     pub allow_upload: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPromoteToken {
+    /// Canonical lowercase `owner/repo` that this staging status/promote token is scoped to.
+    pub repo_key: String,
+    pub token: String,
+}
+
+pub const DEFAULT_FORK_STAGING_MAX_OBJECT_BYTES: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_FORK_STAGING_MAX_DAILY_BYTES: u64 = 200 * 1024 * 1024;
+pub const DEFAULT_FORK_STAGING_MAX_DAILY_OBJECTS: usize = 200;
+
+#[derive(Debug, Clone)]
+pub struct ForkStagingConfig {
+    /// Canonical lowercase `owner/repo` set allowing authenticated fork contributors to upload
+    /// LFS objects into an isolated per-user staging prefix pending maintainer promotion.
+    pub repos: HashSet<String>,
+    pub max_object_bytes: u64,
+    pub max_daily_bytes: u64,
+    pub max_daily_objects: usize,
+    pub require_fork: bool,
+    pub promote_tokens: Vec<RepoPromoteToken>,
+}
+
+impl Default for ForkStagingConfig {
+    fn default() -> Self {
+        Self {
+            repos: HashSet::new(),
+            max_object_bytes: DEFAULT_FORK_STAGING_MAX_OBJECT_BYTES,
+            max_daily_bytes: DEFAULT_FORK_STAGING_MAX_DAILY_BYTES,
+            max_daily_objects: DEFAULT_FORK_STAGING_MAX_DAILY_OBJECTS,
+            require_fork: true,
+            promote_tokens: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     pub github_api_base_url: String,
@@ -78,6 +114,7 @@ pub struct AuthConfig {
     pub static_read_tokens: Vec<String>,
     pub static_write_tokens: Vec<String>,
     pub repo_path_tokens: Vec<RepoPathToken>,
+    pub fork_staging: ForkStagingConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -356,6 +393,44 @@ impl OssConfig {
             format!("{}/{owner_l}/{repo_l}/objects/", self.key_prefix)
         }
     }
+
+    /// Root prefix covering all quarantined fork-staging objects across repositories.
+    /// Useful for configuring a single OSS Lifecycle expiration rule (e.g. 14 days).
+    pub fn staging_root_prefix(&self) -> String {
+        if self.key_prefix.is_empty() {
+            "_staging/".to_string()
+        } else {
+            format!("{}/_staging/", self.key_prefix)
+        }
+    }
+
+    /// Prefix grouping all contributor-staged copies of a given OID for a repository:
+    /// `<prefix>/_staging/<owner>/<repo>/<oid[0..2]>/<oid[2..4]>/<oid>/`
+    pub fn staging_oid_prefix(&self, owner: &str, repo: &str, oid: &str) -> String {
+        let owner_l = owner.to_ascii_lowercase();
+        let repo_l = repo.to_ascii_lowercase();
+        format!(
+            "{}{owner_l}/{repo_l}/{}/{}/{oid}/",
+            self.staging_root_prefix(),
+            &oid[0..2],
+            &oid[2..4]
+        )
+    }
+
+    /// Per-contributor quarantined OSS key for a staged fork upload:
+    /// `<prefix>/_staging/<owner>/<repo>/<oid[0..2]>/<oid[2..4]>/<oid>/<contributor_id>`
+    pub fn staging_object_key(
+        &self,
+        owner: &str,
+        repo: &str,
+        oid: &str,
+        contributor_id: u64,
+    ) -> String {
+        format!(
+            "{}{contributor_id}",
+            self.staging_oid_prefix(owner, repo, oid)
+        )
+    }
 }
 
 impl ServerConfig {
@@ -454,7 +529,49 @@ impl ServerConfig {
             None => None,
         };
 
+        let fork_staging_repos = match env_opt("PUBLIC_FORK_STAGING_REPOS") {
+            Some(raw) => parse_fork_staging_repos(&raw)?,
+            None => HashSet::new(),
+        };
+        let fork_staging_max_object_bytes: u64 = parse_env_or(
+            "FORK_STAGING_MAX_OBJECT_BYTES",
+            DEFAULT_FORK_STAGING_MAX_OBJECT_BYTES,
+        )?;
+        let fork_staging_max_daily_bytes: u64 = parse_env_or(
+            "FORK_STAGING_MAX_DAILY_BYTES",
+            DEFAULT_FORK_STAGING_MAX_DAILY_BYTES,
+        )?;
+        let fork_staging_max_daily_objects: usize = parse_env_or(
+            "FORK_STAGING_MAX_DAILY_OBJECTS",
+            DEFAULT_FORK_STAGING_MAX_DAILY_OBJECTS,
+        )?;
+        let fork_staging_require_fork = parse_bool_or("FORK_STAGING_REQUIRE_FORK", true)?;
+        let fork_staging_promote_tokens = match env_opt("FORK_STAGING_PROMOTE_TOKENS") {
+            Some(raw) => parse_fork_staging_promote_tokens(&raw)?,
+            None => Vec::new(),
+        };
+
+        if fork_staging_max_object_bytes == 0
+            || fork_staging_max_object_bytes > max_object_size_bytes
+        {
+            bail!(
+                "FORK_STAGING_MAX_OBJECT_BYTES must be between 1 and LFS_MAX_OBJECT_SIZE_BYTES ({max_object_size_bytes})"
+            );
+        }
+        if fork_staging_max_daily_bytes == 0 {
+            bail!("FORK_STAGING_MAX_DAILY_BYTES must be >= 1");
+        }
+        if fork_staging_max_daily_objects == 0 {
+            bail!("FORK_STAGING_MAX_DAILY_OBJECTS must be >= 1");
+        }
+
         validate_public_read_conflicts(
+            &public_read_repos,
+            &repo_path_tokens,
+            auto_rotate.as_ref().map(|c| c.repos.as_slice()),
+        )?;
+        validate_fork_staging_config(
+            &fork_staging_repos,
             &public_read_repos,
             &repo_path_tokens,
             auto_rotate.as_ref().map(|c| c.repos.as_slice()),
@@ -475,6 +592,14 @@ impl ServerConfig {
                 static_read_tokens,
                 static_write_tokens,
                 repo_path_tokens,
+                fork_staging: ForkStagingConfig {
+                    repos: fork_staging_repos,
+                    max_object_bytes: fork_staging_max_object_bytes,
+                    max_daily_bytes: fork_staging_max_daily_bytes,
+                    max_daily_objects: fork_staging_max_daily_objects,
+                    require_fork: fork_staging_require_fork,
+                    promote_tokens: fork_staging_promote_tokens,
+                },
             },
             download_check_exists,
             enable_verify,
@@ -686,6 +811,82 @@ pub fn parse_public_read_repos(raw: &str) -> Result<HashSet<String>> {
         .collect())
 }
 
+pub fn parse_fork_staging_repos(raw: &str) -> Result<HashSet<String>> {
+    let pairs = parse_owner_repo_list_for(raw, "PUBLIC_FORK_STAGING_REPOS")?;
+    Ok(pairs
+        .into_iter()
+        .map(|(owner, repo)| {
+            format!(
+                "{}/{}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            )
+        })
+        .collect())
+}
+
+/// Parse `FORK_STAGING_PROMOTE_TOKENS` entries of the form `owner/repo:<secret>` (comma-separated).
+/// Multiple tokens per repo are supported for zero-downtime CI secret rotation.
+pub fn parse_fork_staging_promote_tokens(raw: &str) -> Result<Vec<RepoPromoteToken>> {
+    let mut out = Vec::new();
+    for (idx, item) in raw.split(',').enumerate() {
+        let entry = item.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((raw_repo, raw_secret)) = entry.split_once(':') else {
+            bail!(
+                "invalid FORK_STAGING_PROMOTE_TOKENS entry #{}; expected 'owner/repo:<secret>'",
+                idx + 1
+            );
+        };
+        if raw_secret.contains(':') {
+            bail!(
+                "invalid FORK_STAGING_PROMOTE_TOKENS entry #{}; expected 'owner/repo:<secret>'",
+                idx + 1
+            );
+        }
+        let Some((owner, repo_name)) = raw_repo.trim().split_once('/') else {
+            bail!(
+                "invalid repo in FORK_STAGING_PROMOTE_TOKENS entry #{}; expected 'owner/repo'",
+                idx + 1
+            );
+        };
+        let owner = owner.trim().to_ascii_lowercase();
+        let repo_name = repo_name
+            .trim()
+            .trim_end_matches(".git")
+            .to_ascii_lowercase();
+        if owner.is_empty() || repo_name.is_empty() || repo_name.contains('/') {
+            bail!(
+                "invalid owner/repo in FORK_STAGING_PROMOTE_TOKENS entry #{}",
+                idx + 1
+            );
+        }
+        let token = raw_secret.trim();
+        if token.len() < 16 {
+            bail!(
+                "FORK_STAGING_PROMOTE_TOKENS entry #{} for {owner}/{repo_name} has a token shorter than 16 characters",
+                idx + 1
+            );
+        }
+        if !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            bail!(
+                "FORK_STAGING_PROMOTE_TOKENS entry #{} for {owner}/{repo_name} must use URL-safe characters [A-Za-z0-9_-]",
+                idx + 1
+            );
+        }
+        out.push(RepoPromoteToken {
+            repo_key: format!("{owner}/{repo_name}"),
+            token: token.to_string(),
+        });
+    }
+    Ok(out)
+}
+
 fn parse_owner_repo_list_for(raw: &str, env_name: &str) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for (idx, item) in raw.split(',').enumerate() {
@@ -834,6 +1035,44 @@ pub fn validate_public_read_conflicts(
             if public_read_repos.contains(&key) {
                 bail!(
                     "repository '{key}' cannot be listed in both PUBLIC_READ_REPOS and AUTO_ROTATE_REPOS (auto-rotation is for private repositories only)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_fork_staging_config(
+    fork_staging_repos: &HashSet<String>,
+    public_read_repos: &HashSet<String>,
+    repo_path_tokens: &[RepoPathToken],
+    auto_rotate_repos: Option<&[(String, String)]>,
+) -> Result<()> {
+    for repo_key in fork_staging_repos {
+        if !public_read_repos.contains(repo_key) {
+            bail!(
+                "repository '{repo_key}' in PUBLIC_FORK_STAGING_REPOS must also be listed in PUBLIC_READ_REPOS (fork staging is for public repositories only)"
+            );
+        }
+    }
+    for entry in repo_path_tokens {
+        if fork_staging_repos.contains(&entry.repo_key) {
+            bail!(
+                "repository '{}' cannot be listed in both PUBLIC_FORK_STAGING_REPOS and REPO_PATH_TOKENS",
+                entry.repo_key
+            );
+        }
+    }
+    if let Some(repos) = auto_rotate_repos {
+        for (owner, repo) in repos {
+            let key = format!(
+                "{}/{}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            );
+            if fork_staging_repos.contains(&key) {
+                bail!(
+                    "repository '{key}' cannot be listed in both PUBLIC_FORK_STAGING_REPOS and AUTO_ROTATE_REPOS"
                 );
             }
         }
@@ -1101,5 +1340,28 @@ mod tests {
             AutoRotatePrMergeMethod::Rebase
         );
         assert!(AutoRotatePrMergeMethod::parse("fast-forward").is_err());
+    }
+
+    #[test]
+    fn parse_and_validate_fork_staging_config() {
+        let public = parse_public_read_repos("Example-Org/Public-Repo").unwrap();
+        let staging = parse_fork_staging_repos("example-org/public-repo.git").unwrap();
+        assert!(staging.contains("example-org/public-repo"));
+        assert!(validate_fork_staging_config(&staging, &public, &[], None).is_ok());
+
+        // Rejects repos not in PUBLIC_READ_REPOS
+        let non_public = parse_fork_staging_repos("example-org/private-repo").unwrap();
+        assert!(validate_fork_staging_config(&non_public, &public, &[], None).is_err());
+
+        // Promote tokens validation
+        let tokens =
+            parse_fork_staging_promote_tokens("Example-Org/Public-Repo.git:0123456789abcdef_ci")
+                .unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].repo_key, "example-org/public-repo");
+        assert_eq!(tokens[0].token, "0123456789abcdef_ci");
+        assert!(parse_fork_staging_promote_tokens("org/repo:short").is_err());
+        assert!(parse_fork_staging_promote_tokens("org/repo:bad:token0123456789").is_err());
+        assert!(parse_fork_staging_promote_tokens("org/repo:01234567/89abcdef").is_err());
     }
 }
