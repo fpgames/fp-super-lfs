@@ -83,7 +83,7 @@ cargo test --all-targets
 ### 步骤 1：部署与健康检查
 1. 在目标宿主机创建权限 `0600` 的 `.env`（位于 Git 仓库外，参考 `.env.example`），填入真实 `OSS_*`、`ALLOWED_ORGS`、`LFS_PUBLIC_URL` 并持久化挂载 `/data` 卷：
    - **阿里云 ECS 实例 RAM 角色（推荐，零 AK/SK）**：为 ECS 绑定上述最小权限角色后，不设置 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`（或显式设 `OSS_AUTH_MODE=ecs_ram_role`，多角色时指定 `OSS_ECS_RAM_ROLE`），服务通过 IMDSv2 自动获取并刷新 STS 凭据，在 OSS V4 预签名中携带 `x-oss-security-token`。若容器以 Docker bridge 模式运行且 ECS 开启强制 IMDSv2，需将实例元数据 `HttpPutResponseHopLimit` 设为 `>= 2`。
-   - **私有库路径密钥 + 自动轮换（推荐私有库）**：生成 64 位随机 hex 密钥填入 `REPO_PATH_TOKENS=your-org/your-repo:<64位hex>`；同时配置 `AUTO_ROTATE_REPOS=your-org/your-repo` 与具备目标仓库写权限的 `AUTO_ROTATE_GITHUB_TOKEN`，状态持久化在 `/data/path_token_rotation.json`（移出协作者时自动换钥并同步全分支 `.lfsconfig`，宽限期后废止旧密钥）。**严禁对公开仓库使用路径密钥模式。**
+   - **私有库路径密钥 + 自动轮换（推荐私有库）**：生成 64 位随机 hex 密钥填入 `REPO_PATH_TOKENS=your-org/your-repo:<64位hex>`；同时配置 `AUTO_ROTATE_REPOS=your-org/your-repo` 与具备目标仓库写权限的 `AUTO_ROTATE_GITHUB_TOKEN`（Fine-grained PAT 需 `Contents: Read and write`、`Administration: Read-only`，PR 轮换另需 `Pull requests: Read and write`），状态持久化在 `/data/path_token_rotation.json`（移出协作者时自动换钥并同步目标分支 `.lfsconfig`，宽限期后废止旧密钥）。可选配置 `AUTO_ROTATE_BRANCHES=main,release` 限定轮换分支白名单，以及 `AUTO_ROTATE_PR_MODE=auto|always|never`（默认 `auto`，直推受保护分支被拒时自动开临时分支提 PR 并尝试合并/开启 Auto-merge，`always` 则始终走 PR；合并方式由 `AUTO_ROTATE_PR_MERGE_METHOD=squash|merge|rebase` 控制）。**严禁对公开仓库使用路径密钥模式。**
    - **纯 HTTPS（GitHub PAT / CI `GITHUB_TOKEN`）**：开箱即用，无需额外服务端 GitHub Token。
 2. 启动容器（`docker compose up -d --build`）并验证 `http://127.0.0.1:<port>/healthz` 返回 `200 OK`、容器内 `git-lfs-oss verify-oss --write-test` 通过。
 3. 配置 Nginx HTTPS 反代（参考 `nginx/git-lfs-oss.conf.example`）与自动续期 TLS 证书：禁止对外暴露 `/healthz`，保留 `Authorization` 头，关闭缓存，并对 `/k/` 路由设置 `access_log off`。
