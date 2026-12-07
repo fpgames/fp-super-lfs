@@ -626,7 +626,30 @@ async fn process_upload_batch(
                             error: None,
                         }
                     }
-                    Ok(_) => match state.oss.presign_upload(&key).await {
+                    Ok(Some(meta)) => {
+                        warn!(
+                            owner,
+                            repo,
+                            oid = %obj.oid,
+                            stored_size = meta.size,
+                            requested_size = size,
+                            "refusing upload that would overwrite existing OSS object with mismatched size"
+                        );
+                        ResponseObject {
+                            oid: obj.oid,
+                            size,
+                            authenticated: None,
+                            actions: None,
+                            error: Some(ObjectError {
+                                code: 422,
+                                message: format!(
+                                    "Object already exists with size {} (requested {size}); refusing overwrite",
+                                    meta.size
+                                ),
+                            }),
+                        }
+                    }
+                    Ok(None) => match state.oss.presign_upload(&key).await {
                         Ok(signed) => {
                             let verify = verify_url.map(|v_href| {
                                 let mut h = HashMap::new();
@@ -917,7 +940,31 @@ async fn process_fork_staging_upload_batch(
                             error: None,
                         };
                     }
-                    Ok(_) => {}
+                    Ok(Some(meta)) => {
+                        warn!(
+                            owner,
+                            repo,
+                            oid = %obj.oid,
+                            contributor_id,
+                            stored_size = meta.size,
+                            requested_size = size,
+                            "refusing fork staging upload for OID that already exists in production with different size"
+                        );
+                        return ResponseObject {
+                            oid: obj.oid,
+                            size,
+                            authenticated: None,
+                            actions: None,
+                            error: Some(ObjectError {
+                                code: 422,
+                                message: format!(
+                                    "Object already exists in production with size {} (requested {size}); refusing staging upload",
+                                    meta.size
+                                ),
+                            }),
+                        };
+                    }
+                    Ok(None) => {}
                     Err(e) => {
                         warn!(error = %e, oid = %obj.oid, "OSS production HEAD check failed during fork staging upload");
                         return ResponseObject {
@@ -2582,5 +2629,132 @@ mod tests {
 
         oss_server.abort();
         gh_server.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_batch_refuses_overwrite_when_existing_object_size_differs() {
+        use axum::http::Method;
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+
+        let oid = "0123456789abcdef".repeat(4);
+        let prod_key = format!(
+            "lfs/example-org/demo/objects/{}/{}/{oid}",
+            &oid[0..2],
+            &oid[2..4]
+        );
+        let oss_store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        oss_store
+            .lock()
+            .unwrap()
+            .insert(prod_key, b"original-16bytes".to_vec());
+
+        let mock_oss_app = Router::new().route(
+            "/{*path}",
+            axum::routing::any({
+                let store = Arc::clone(&oss_store);
+                move |method: Method, Path(path): Path<String>| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let key = path.trim_start_matches('/').to_string();
+                        if method == Method::HEAD {
+                            if let Some(data) = store.lock().unwrap().get(&key) {
+                                return (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_LENGTH, data.len().to_string())],
+                                    Vec::<u8>::new(),
+                                )
+                                    .into_response();
+                            }
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        StatusCode::METHOD_NOT_ALLOWED.into_response()
+                    }
+                }
+            }),
+        );
+        let oss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oss_addr = oss_listener.local_addr().unwrap();
+        let oss_server = tokio::spawn(async move {
+            let _ = axum::serve(oss_listener, mock_oss_app).await;
+        });
+
+        let mut st = test_state();
+        let oss_cfg = OssConfig {
+            bucket: "example-bucket".to_string(),
+            region: "cn-shanghai".to_string(),
+            endpoint: EndpointSpec::parse(&format!("http://oss-test.local:{}", oss_addr.port()))
+                .unwrap(),
+            internal_endpoint: None,
+            download_base_url: None,
+            auth: OssAuthSource::Static(StaticOssCredentials {
+                access_key_id: "AKIDTEST".to_string(),
+                access_key_secret: "SECRETTEST".to_string(),
+                security_token: None,
+            }),
+            key_prefix: "lfs".to_string(),
+            presign_expires_secs: 600,
+        };
+        let http = reqwest::Client::builder()
+            .resolve("example-bucket.oss-test.local", oss_addr)
+            .build()
+            .unwrap();
+        let oss = OssClient::new(oss_cfg.clone(), false)
+            .unwrap()
+            .with_http_client(http);
+        let mut cfg = (*st.config).clone();
+        cfg.oss = oss_cfg;
+        st.config = Arc::new(cfg);
+        st.oss = oss;
+        let app = build_router(st);
+
+        // Matching size -> deduplicated (no upload action, no error)
+        let same_size_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/k/demo_secret_rw_token_0123456789/example-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(format!(
+                        r#"{{"operation":"upload","objects":[{{"oid":"{oid}","size":16}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_size_resp.status(), StatusCode::OK);
+        let same_parsed: BatchResponse = serde_json::from_slice(
+            &axum::body::to_bytes(same_size_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(same_parsed.objects[0].error.is_none());
+        assert!(same_parsed.objects[0].actions.is_none());
+
+        // Mismatched size for existing OID -> refused with 422, never presigns overwrite PUT
+        let diff_size_resp = app
+            .oneshot(
+                Request::post("/k/demo_secret_rw_token_0123456789/example-org/demo/objects/batch")
+                    .header(header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(Body::from(format!(
+                        r#"{{"operation":"upload","objects":[{{"oid":"{oid}","size":999}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff_size_resp.status(), StatusCode::OK);
+        let diff_parsed: BatchResponse = serde_json::from_slice(
+            &axum::body::to_bytes(diff_size_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(diff_parsed.objects[0].actions.is_none());
+        let err = diff_parsed.objects[0].error.as_ref().unwrap();
+        assert_eq!(err.code, 422);
+        assert!(err.message.contains("refusing overwrite"));
+
+        oss_server.abort();
     }
 }
