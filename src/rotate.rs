@@ -219,6 +219,20 @@ impl RepoTokenRotator {
         }
     }
 
+    fn pending_grace_token(&self, old_token: String) -> Option<(String, Option<Instant>)> {
+        if self.config.pending_max_grace_secs == 0 {
+            return None;
+        }
+        let max_secs = self
+            .config
+            .pending_max_grace_secs
+            .max(self.config.grace_secs);
+        Some((
+            old_token,
+            Some(Instant::now() + Duration::from_secs(max_secs)),
+        ))
+    }
+
     async fn reconcile_repo(&self, owner: &str, repo: &str) -> Result<()> {
         let repo_key = canonical_repo_key(owner, repo);
         let current_members = self.fetch_repo_collaborators(owner, repo).await?;
@@ -246,12 +260,10 @@ impl RepoTokenRotator {
                 let old_token = existing.active_token;
                 let new_token = generate_random_hex_token();
 
-                // Activate new token immediately while keeping old token alive during branch sync
-                self.auth.set_dynamic_path_token(
-                    &repo_key,
-                    new_token.clone(),
-                    Some((old_token.clone(), None)),
-                );
+                // Activate new token immediately while bounding old-token lifetime during branch sync
+                let pending_grace = self.pending_grace_token(old_token.clone());
+                self.auth
+                    .set_dynamic_path_token(&repo_key, new_token.clone(), pending_grace);
 
                 let mut next_state = RepoRotationState {
                     active_token: new_token.clone(),
@@ -293,13 +305,14 @@ impl RepoTokenRotator {
                         );
                     }
                     Ok(stats) => {
-                        info!(
+                        warn!(
                             owner = %owner,
                             repo = %repo,
                             updated_branches = stats.updated,
                             skipped_branches = stats.skipped,
                             pending_prs = ?stats.pending_prs,
-                            "auto-rotation PR(s) opened and awaiting merge; keeping previous token active until merged"
+                            pending_max_grace_secs = self.config.pending_max_grace_secs,
+                            "auto-rotation PR(s) opened and awaiting merge; previous token will expire after pending_max_grace_secs if not merged sooner"
                         );
                     }
                     Err(e) => {
@@ -307,7 +320,8 @@ impl RepoTokenRotator {
                             owner = %owner,
                             repo = %repo,
                             error = %e,
-                            "branch .lfsconfig sync incomplete after token rotation; keeping previous token until retry succeeds"
+                            pending_max_grace_secs = self.config.pending_max_grace_secs,
+                            "branch .lfsconfig sync incomplete after token rotation; previous token bounded by pending_max_grace_secs while retrying"
                         );
                     }
                 }
@@ -830,23 +844,27 @@ impl RepoTokenRotator {
         }
 
         if !pr.node_id.is_empty() {
-            if let Err(e) = self.enable_pr_auto_merge(&pr.node_id).await {
-                warn!(
-                    owner = %owner,
-                    repo = %repo,
-                    branch = %base_branch,
-                    pr_number = pr.number,
-                    error = %e,
-                    "could not enable GitHub auto-merge for rotation PR; will re-attempt merge on next interval"
-                );
-            } else {
-                info!(
-                    owner = %owner,
-                    repo = %repo,
-                    branch = %base_branch,
-                    pr_number = pr.number,
-                    "enabled GitHub auto-merge for rotation pull request"
-                );
+            match self.enable_pr_auto_merge_or_enqueue(&pr.node_id).await {
+                Err(e) => {
+                    warn!(
+                        owner = %owner,
+                        repo = %repo,
+                        branch = %base_branch,
+                        pr_number = pr.number,
+                        error = %e,
+                        "could not enable GitHub auto-merge or enqueue rotation PR; will re-attempt merge on next interval"
+                    );
+                }
+                Ok(action) => {
+                    info!(
+                        owner = %owner,
+                        repo = %repo,
+                        branch = %base_branch,
+                        pr_number = pr.number,
+                        action,
+                        "scheduled GitHub auto-merge/enqueue for rotation pull request"
+                    );
+                }
             }
         }
 
@@ -1039,7 +1057,7 @@ impl RepoTokenRotator {
             title: format!("chore(lfs): rotate repository LFS access token ({base_branch})"),
             head: head_branch,
             base: base_branch,
-            body: "Automated `.lfsconfig` path-token rotation triggered by repository collaborator change.\n\nNo plaintext secrets are written to logs; the previous token stays active until this PR is merged.",
+            body: "Automated `.lfsconfig` path-token rotation triggered by repository collaborator change.\n\nNo plaintext secrets are written to logs; the previous token expires automatically once merged or when the configured maximum pending grace period elapses.",
         };
         let resp = self
             .http
@@ -1131,20 +1149,14 @@ impl RepoTokenRotator {
         }
     }
 
-    async fn enable_pr_auto_merge(&self, pull_request_node_id: &str) -> Result<()> {
+    async fn run_graphql_mutation(
+        &self,
+        op_name: &str,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<()> {
         let url = graphql_endpoint(&self.api_base);
-        let query = r#"mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!) {
-  enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod }) {
-    pullRequest { number }
-  }
-}"#;
-        let body = GraphQlRequest {
-            query,
-            variables: serde_json::json!({
-                "pullRequestId": pull_request_node_id,
-                "mergeMethod": self.config.pr_merge_method.graphql_name(),
-            }),
-        };
+        let body = GraphQlRequest { query, variables };
         let resp = self
             .http
             .post(&url)
@@ -1155,10 +1167,7 @@ impl RepoTokenRotator {
             .await?;
 
         if !resp.status().is_success() {
-            bail!(
-                "GitHub GraphQL enablePullRequestAutoMerge returned {}",
-                resp.status()
-            );
+            bail!("GitHub GraphQL {op_name} returned {}", resp.status());
         }
         let parsed: GraphQlResponse = resp.json().await?;
         if !parsed.errors.is_empty() {
@@ -1168,9 +1177,81 @@ impl RepoTokenRotator {
                 .map(|e| e.message)
                 .collect::<Vec<_>>()
                 .join("; ");
-            bail!("GitHub GraphQL enablePullRequestAutoMerge error: {msg}");
+            bail!("GitHub GraphQL {op_name} error: {msg}");
         }
         Ok(())
+    }
+
+    /// Enable GitHub auto-merge on a rotation PR, with fallbacks for Merge Queue branches:
+    /// 1. Try `enablePullRequestAutoMerge` with the configured `mergeMethod`.
+    /// 2. If rejected (e.g., Merge Queue requires its own merge method), retry without `mergeMethod`.
+    /// 3. If rejected because the PR is already clean/ready for Merge Queue, call `enqueuePullRequest`.
+    async fn enable_pr_auto_merge_or_enqueue(
+        &self,
+        pull_request_node_id: &str,
+    ) -> Result<&'static str> {
+        let with_method_query = r#"mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!) {
+  enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod }) {
+    pullRequest { number }
+  }
+}"#;
+        let first_err = match self
+            .run_graphql_mutation(
+                "enablePullRequestAutoMerge",
+                with_method_query,
+                serde_json::json!({
+                    "pullRequestId": pull_request_node_id,
+                    "mergeMethod": self.config.pr_merge_method.graphql_name(),
+                }),
+            )
+            .await
+        {
+            Ok(()) => return Ok("auto_merge_enabled"),
+            Err(e) => e,
+        };
+
+        let default_method_query = r#"mutation($pullRequestId: ID!) {
+  enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId }) {
+    pullRequest { number }
+  }
+}"#;
+        let second_err = match self
+            .run_graphql_mutation(
+                "enablePullRequestAutoMerge(default)",
+                default_method_query,
+                serde_json::json!({
+                    "pullRequestId": pull_request_node_id,
+                }),
+            )
+            .await
+        {
+            Ok(()) => return Ok("auto_merge_enabled_default_method"),
+            Err(e) => e,
+        };
+
+        let combined_lower = format!("{first_err}; {second_err}").to_ascii_lowercase();
+        if combined_lower.contains("clean") || combined_lower.contains("queue") {
+            let enqueue_query = r#"mutation($pullRequestId: ID!) {
+  enqueuePullRequest(input: { pullRequestId: $pullRequestId }) {
+    mergeQueueEntry { id }
+  }
+}"#;
+            if self
+                .run_graphql_mutation(
+                    "enqueuePullRequest",
+                    enqueue_query,
+                    serde_json::json!({
+                        "pullRequestId": pull_request_node_id,
+                    }),
+                )
+                .await
+                .is_ok()
+            {
+                return Ok("enqueued_in_merge_queue");
+            }
+        }
+
+        Err(first_err)
     }
 }
 
@@ -1591,6 +1672,7 @@ mod tests {
             state_path: state_path.clone(),
             interval_secs: 60,
             grace_secs: 0, // immediate revocation for deterministic test
+            pending_max_grace_secs: 3_600,
             branches: Default::default(),
             pr_mode: AutoRotatePrMode::Auto,
             pr_merge_method: Default::default(),
@@ -2051,6 +2133,7 @@ mod tests {
             state_path: state_path.clone(),
             interval_secs: 60,
             grace_secs: 0,
+            pending_max_grace_secs: 3_600,
             branches: parse_auto_rotate_branches("example-org/demo:main,example-org/demo:team/dev")
                 .unwrap(),
             pr_mode: AutoRotatePrMode::Auto,
@@ -2106,6 +2189,7 @@ mod tests {
             state_path: state_path.clone(),
             interval_secs: 60,
             grace_secs: 0,
+            pending_max_grace_secs: 3_600,
             branches: parse_auto_rotate_branches("main").unwrap(),
             pr_mode: AutoRotatePrMode::Always,
             pr_merge_method: AutoRotatePrMergeMethod::Squash,
@@ -2173,6 +2257,325 @@ mod tests {
         assert!(auth
             .authorize_path_token(&tok2, "example-org", "demo", Operation::Upload)
             .is_ok());
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn pending_rotation_grace_cap_and_merge_queue_fallbacks() {
+        use crate::auth::Operation;
+        use crate::config::{
+            parse_auto_rotate_branches, AuthConfig, AutoRotatePrMergeMethod, RepoPathToken,
+        };
+        use axum::extract::{Path as AxumPath, Query, State as AxumState};
+        use axum::routing::{get, patch, post, put};
+        use axum::{Json, Router};
+        use std::collections::HashMap;
+        use std::sync::RwLock;
+
+        #[derive(Default)]
+        struct MockQueueGitHub {
+            members: RwLock<Vec<String>>,
+            branches: RwLock<HashMap<String, (String, String, String)>>,
+            prs: RwLock<Vec<(u64, String, String, String)>>,
+            graphql_log: RwLock<Vec<String>>,
+            /// When true, both enablePullRequestAutoMerge mutations return clean-status error so
+            /// enqueuePullRequest is exercised.
+            clean_for_enqueue: RwLock<bool>,
+        }
+
+        let bootstrap_tok = "2".repeat(64);
+        let initial_lfs = format!(
+            "[lfs]\n    url = https://lfs.example.com/k/{bootstrap_tok}/example-org/demo\n"
+        );
+        let mock = Arc::new(MockQueueGitHub::default());
+        *mock.members.write().unwrap() = vec!["alice".to_string(), "bob".to_string()];
+        mock.branches.write().unwrap().insert(
+            "main".to_string(),
+            (
+                "head_main_1".to_string(),
+                "sha_main".to_string(),
+                initial_lfs,
+            ),
+        );
+
+        let app = Router::new()
+            .route(
+                "/repos/example-org/demo/collaborators",
+                get(|AxumState(m): AxumState<Arc<MockQueueGitHub>>| async move {
+                    let list: Vec<serde_json::Value> = m
+                        .members
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .map(|u| serde_json::json!({ "login": u }))
+                        .collect();
+                    Json(list)
+                }),
+            )
+            .route(
+                "/repos/example-org/demo/branches",
+                get(|AxumState(m): AxumState<Arc<MockQueueGitHub>>| async move {
+                    let list: Vec<serde_json::Value> = m
+                        .branches
+                        .read()
+                        .unwrap()
+                        .keys()
+                        .map(|b| serde_json::json!({ "name": b }))
+                        .collect();
+                    Json(list)
+                }),
+            )
+            .route(
+                "/repos/example-org/demo/contents/.lfsconfig",
+                get(
+                    |AxumState(m): AxumState<Arc<MockQueueGitHub>>,
+                     Query(q): Query<HashMap<String, String>>| async move {
+                        let branch = q.get("ref").cloned().unwrap_or_default();
+                        let guard = m.branches.read().unwrap();
+                        if let Some((_, sha, content)) = guard.get(&branch) {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "sha": sha,
+                                    "encoding": "base64",
+                                    "content": BASE64.encode(content.as_bytes()),
+                                })),
+                            )
+                        } else {
+                            (StatusCode::NOT_FOUND, Json(serde_json::json!({})))
+                        }
+                    },
+                )
+                .put(
+                    |AxumState(m): AxumState<Arc<MockQueueGitHub>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let branch = body["branch"].as_str().unwrap().to_string();
+                        let decoded = String::from_utf8(
+                            BASE64.decode(body["content"].as_str().unwrap()).unwrap(),
+                        )
+                        .unwrap();
+                        let mut guard = m.branches.write().unwrap();
+                        guard.insert(branch, ("head_pr".to_string(), "sha_pr".to_string(), decoded));
+                        (StatusCode::OK, Json(serde_json::json!({})))
+                    },
+                ),
+            )
+            .route(
+                "/repos/example-org/demo/git/ref/heads/{*branch}",
+                get(
+                    |AxumState(m): AxumState<Arc<MockQueueGitHub>>,
+                     AxumPath(branch): AxumPath<String>| async move {
+                        let guard = m.branches.read().unwrap();
+                        if let Some((head_sha, _, _)) = guard.get(&branch) {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({ "object": { "sha": head_sha } })),
+                            )
+                        } else {
+                            (StatusCode::NOT_FOUND, Json(serde_json::json!({})))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/example-org/demo/git/refs",
+                post(
+                    |AxumState(m): AxumState<Arc<MockQueueGitHub>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let ref_name = body["ref"].as_str().unwrap();
+                        let branch = ref_name.strip_prefix("refs/heads/").unwrap().to_string();
+                        let sha = body["sha"].as_str().unwrap().to_string();
+                        let main_content = m.branches.read().unwrap()["main"].2.clone();
+                        m.branches
+                            .write()
+                            .unwrap()
+                            .insert(branch, (sha, "sha_new".to_string(), main_content));
+                        (StatusCode::CREATED, Json(serde_json::json!({})))
+                    },
+                ),
+            )
+            .route(
+                "/repos/example-org/demo/git/refs/heads/{*branch}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/example-org/demo/pulls",
+                get(
+                    |AxumState(m): AxumState<Arc<MockQueueGitHub>>,
+                     Query(q): Query<HashMap<String, String>>| async move {
+                        let head_q = q.get("head").cloned().unwrap_or_default();
+                        let head_branch = head_q
+                            .split_once(':')
+                            .map(|(_, b)| b.to_string())
+                            .unwrap_or(head_q);
+                        let base_q = q.get("base").cloned().unwrap_or_default();
+                        let list: Vec<serde_json::Value> = m
+                            .prs
+                            .read()
+                            .unwrap()
+                            .iter()
+                            .filter(|(_, _, h, b)| h == &head_branch && b == &base_q)
+                            .map(|(n, nid, _, _)| {
+                                serde_json::json!({ "number": n, "node_id": nid })
+                            })
+                            .collect();
+                        Json(list)
+                    },
+                )
+                .post(
+                    |AxumState(m): AxumState<Arc<MockQueueGitHub>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let head = body["head"].as_str().unwrap().to_string();
+                        let base = body["base"].as_str().unwrap().to_string();
+                        let mut prs = m.prs.write().unwrap();
+                        let num = (prs.len() as u64) + 1;
+                        let node_id = format!("PR_mq_{num}");
+                        prs.push((num, node_id.clone(), head, base));
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({ "number": num, "node_id": node_id })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/example-org/demo/pulls/{number}/merge",
+                put(|| async {
+                    (
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        Json(serde_json::json!({
+                            "message": "Pull request must be merged through the merge queue."
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/graphql",
+                post(
+                    |AxumState(m): AxumState<Arc<MockQueueGitHub>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let query = body["query"].as_str().unwrap_or_default();
+                        let has_method = body["variables"].get("mergeMethod").is_some();
+                        if query.contains("enqueuePullRequest") {
+                            m.graphql_log.write().unwrap().push("enqueue".to_string());
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "data": { "enqueuePullRequest": { "mergeQueueEntry": { "id": "MQE_1" } } }
+                                })),
+                            );
+                        }
+                        if has_method {
+                            m.graphql_log
+                                .write()
+                                .unwrap()
+                                .push("auto_merge_with_method".to_string());
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "errors": [{ "message": "Merge method squash is not allowed on merge queue" }]
+                                })),
+                            );
+                        }
+                        m.graphql_log
+                            .write()
+                            .unwrap()
+                            .push("auto_merge_default".to_string());
+                        if *m.clean_for_enqueue.read().unwrap() {
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "errors": [{ "message": "Pull request is in clean status" }]
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "data": { "enablePullRequestAutoMerge": { "pullRequest": { "number": 1 } } }
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&mock));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "git-lfs-oss-e2e-mq-cap-{}",
+            generate_random_hex_token()
+        ));
+        let state_path = tmp_dir.join("rotation.json");
+
+        let auth = AuthService::new(AuthConfig {
+            github_api_base_url: format!("http://{addr}"),
+            allowed_orgs: ["example-org".to_string()].into_iter().collect(),
+            allowed_repos: Default::default(),
+            public_read_repos: Default::default(),
+            cache_ttl_secs: 60,
+            static_read_tokens: vec![],
+            static_write_tokens: vec![],
+            repo_path_tokens: vec![RepoPathToken {
+                repo_key: "example-org/demo".to_string(),
+                token: bootstrap_tok.clone(),
+                allow_upload: true,
+            }],
+            fork_staging: Default::default(),
+        })
+        .unwrap();
+        let mut bootstrap = BTreeMap::new();
+        bootstrap.insert("example-org/demo".to_string(), bootstrap_tok.clone());
+
+        // pending_max_grace_secs = 0 immediately revokes old token even while PR is pending merge
+        let rot_cfg = AutoRotateConfig {
+            repos: vec![("example-org".to_string(), "demo".to_string())],
+            github_token: "test-gh-token".to_string(),
+            state_path: state_path.clone(),
+            interval_secs: 60,
+            grace_secs: 0,
+            pending_max_grace_secs: 0,
+            branches: parse_auto_rotate_branches("main").unwrap(),
+            pr_mode: AutoRotatePrMode::Always,
+            pr_merge_method: AutoRotatePrMergeMethod::Squash,
+        };
+        let rotator = RepoTokenRotator::new(
+            format!("http://{addr}"),
+            "https://lfs.example.com".to_string(),
+            rot_cfg,
+            bootstrap,
+            auth.clone(),
+        )
+        .unwrap();
+
+        rotator.reconcile_all().await;
+        mock.members.write().unwrap().retain(|u| u != "bob");
+        rotator.reconcile_all().await;
+
+        // 1. Old token immediately rejected because pending_max_grace_secs == 0
+        assert!(auth
+            .authorize_path_token(&bootstrap_tok, "example-org", "demo", Operation::Download)
+            .is_err());
+        // 2. GraphQL fell back from explicit SQUASH to method-less auto-merge for Merge Queue
+        assert_eq!(
+            mock.graphql_log.read().unwrap().as_slice(),
+            &["auto_merge_with_method", "auto_merge_default"]
+        );
+
+        // 3. When PR is already clean for merge queue, rotator falls back to enqueuePullRequest
+        mock.graphql_log.write().unwrap().clear();
+        *mock.clean_for_enqueue.write().unwrap() = true;
+        rotator.reconcile_all().await;
+        assert_eq!(
+            mock.graphql_log.read().unwrap().as_slice(),
+            &["auto_merge_with_method", "auto_merge_default", "enqueue"]
+        );
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);

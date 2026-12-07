@@ -222,6 +222,8 @@ impl AutoRotateBranchFilter {
     }
 }
 
+pub const DEFAULT_AUTO_ROTATE_PENDING_MAX_GRACE_SECS: u64 = 3_600;
+
 #[derive(Debug, Clone)]
 pub struct AutoRotateConfig {
     /// Repositories `(owner, repo)` monitored for collaborator removals and auto-rotated.
@@ -230,6 +232,9 @@ pub struct AutoRotateConfig {
     pub state_path: PathBuf,
     pub interval_secs: u64,
     pub grace_secs: u64,
+    /// Upper bound (in seconds) that a previous path token may remain valid while rotation PR(s)
+    /// or branch sync retries are still pending. `0` revokes the old token immediately.
+    pub pending_max_grace_secs: u64,
     pub branches: AutoRotateBranchFilter,
     pub pr_mode: AutoRotatePrMode,
     pub pr_merge_method: AutoRotatePrMergeMethod,
@@ -496,11 +501,18 @@ impl ServerConfig {
                     );
                     let interval_secs: u64 = parse_env_or("AUTO_ROTATE_INTERVAL_SECS", 300)?;
                     let grace_secs: u64 = parse_env_or("AUTO_ROTATE_GRACE_SECS", 120)?;
+                    let pending_max_grace_secs: u64 = parse_env_or(
+                        "AUTO_ROTATE_PENDING_MAX_GRACE_SECS",
+                        DEFAULT_AUTO_ROTATE_PENDING_MAX_GRACE_SECS,
+                    )?;
                     if !(60..=86_400).contains(&interval_secs) {
                         bail!("AUTO_ROTATE_INTERVAL_SECS must be between 60 and 86400");
                     }
                     if grace_secs > 3_600 {
                         bail!("AUTO_ROTATE_GRACE_SECS must be between 0 and 3600");
+                    }
+                    if pending_max_grace_secs > 86_400 {
+                        bail!("AUTO_ROTATE_PENDING_MAX_GRACE_SECS must be between 0 and 86400");
                     }
                     let branches = match env_opt("AUTO_ROTATE_BRANCHES") {
                         Some(raw) => parse_auto_rotate_branches(&raw)?,
@@ -520,6 +532,7 @@ impl ServerConfig {
                         state_path,
                         interval_secs,
                         grace_secs,
+                        pending_max_grace_secs,
                         branches,
                         pr_mode,
                         pr_merge_method,
