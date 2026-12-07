@@ -1579,6 +1579,7 @@ mod tests {
                 token: bootstrap_tok.clone(),
                 allow_upload: true,
             }],
+            fork_staging: Default::default(),
         };
         let auth = AuthService::new(auth_cfg.clone()).unwrap();
         let mut bootstrap = BTreeMap::new();
@@ -2038,6 +2039,7 @@ mod tests {
                 token: bootstrap_tok.clone(),
                 allow_upload: true,
             }],
+            fork_staging: Default::default(),
         };
         let auth = AuthService::new(auth_cfg).unwrap();
         let mut bootstrap = BTreeMap::new();

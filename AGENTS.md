@@ -12,7 +12,7 @@
 - **数据面零中转**：服务端只处理 JSON 元数据与鉴权，绝不代理二进制大文件流。
 - **鉴权双模式与安全边界（均仅走 HTTPS 443 端口）**：
   - **私有库路径密钥模式（`REPO_PATH_TOKENS`，推荐私有库日常协作）**：提供 `/k/{path_token}/{owner}/{repo}/...` 路由，按 `owner/repo` 严格隔离与常数时间比对；Rust `TraceLayer` 与 Nginx 均对 `/k/` 路径脱敏/免记访问日志，绝不落盘明文密钥，仅限私有仓库使用；可选开启 `AUTO_ROTATE_REPOS` 在协作者移出时自动换钥并同步全分支 `.lfsconfig`。
-  - **纯 HTTPS 模式（GitHub PAT / Actions `GITHUB_TOKEN`，可选公开库匿名读）**：面向 CI、公开仓库或按人隔离只读/写入权限场景；内存中仅以 `SHA-256(token):owner/repo` 作 `moka` 缓存键，不保存明文 Token。公开仓库可通过 `PUBLIC_READ_REPOS=your-org/public-repo` 显式放行匿名 `download`（零配置 `git clone`），`upload` 与 `/locks/verify` 仍强制校验 GitHub `push` 权限，且启动期禁止与 `REPO_PATH_TOKENS`/`AUTO_ROTATE_REPOS` 重叠。
+  - **纯 HTTPS 模式（GitHub PAT / Actions `GITHUB_TOKEN`，可选公开库匿名读 + Fork Staging）**：面向 CI、公开仓库或按人隔离只读/写入权限场景；内存中仅以 `SHA-256(token):owner/repo` 作 `moka` 缓存键，不保存明文 Token。公开仓库可通过 `PUBLIC_READ_REPOS=your-org/public-repo` 显式放行匿名 `download`（零配置 `git clone`），`upload` 与 `/locks/verify` 仍强制校验 GitHub `push` 权限，且启动期禁止与 `REPO_PATH_TOKENS`/`AUTO_ROTATE_REPOS` 重叠。若同时配置 `PUBLIC_FORK_STAGING_REPOS=your-org/public-repo`，无 `push` 权限但拥有目标仓库公开 Fork 的外部贡献者可将 LFS 对象上传至按人隔离的暂存前缀 `<prefix>/_staging/<owner>/<repo>/<aa>/<bb>/<oid>/<github_user_id>`（受单文件大小与 24h 配额约束）；匿名下载严格不读暂存区，维护者可本地预览并通过 `POST /{owner}/{repo}/staging/status` 与 `/staging/promote`（流式校验完整 SHA-256 后 OSS 内网 `CopyObject` 转正）安全入库。
 - **无状态与极简容器**：不引入数据库；容器以非 root 用户（UID 10001）、`read_only: true`、`cap_drop: ALL` 运行，仅 `/data` 挂载持久化卷保存自动轮换状态（`path_token_rotation.json`）。
 - **单二进制多子命令**：`serve` / `migrate` / `verify-oss` / `healthcheck`。
 
@@ -44,7 +44,8 @@
 | `src/oss.rs` | 阿里云 OSS V4 (`OSS4-HMAC-SHA256`) 预签名算法与异步 `HEAD/PUT/GET/ListObjectsV2` 客户端 |
 | `src/auth.rs` | HTTP Basic/Bearer 提取、白名单校验、GitHub API 权限校验、动态路径密钥表与 `moka` 缓存 |
 | `src/rotate.rs` | 私有库协作者移出检测、64 位随机路径密钥自动轮换、全分支 `.lfsconfig` 自动同步与 `/data` 原子状态持久化 |
-| `src/lfs.rs` | Axum 路由（`/{owner}/{repo}/objects/batch`、`/k/{token}/{owner}/{repo}/objects/batch`、`/locks/verify`、`/verify`、`/healthz`）与 LFS 协议响应 |
+| `src/lfs.rs` | Axum 路由（`/{owner}/{repo}/objects/batch`、`/k/{token}/{owner}/{repo}/objects/batch`、`/staging/status`、`/staging/promote`、`/locks/verify`、`/verify`、`/healthz`）与 LFS 协议响应 |
+| `src/staging.rs` | 公开库 Fork 暂存区按用户 24 小时滚动窗口配额追踪（内存上限有界，适配小内存容器） |
 | `src/migrate.rs` | 本地对象目录扫描、SHA-256 校验、OSS 列举去重与流式高并发上传 |
 | `src/error.rs` | 统一错误类型与 `application/vnd.git-lfs+json` 错误响应（401 自动携带 `WWW-Authenticate`） |
 
@@ -63,7 +64,7 @@ cargo test --all-targets
 
 ### 步骤 0：前置核对（阿里云 OSS 与 RAM 最小权限）
 - **OSS Bucket**：建议与部署服务器同地域（如 `cn-shanghai`），存储类型标准存储、本地冗余（LRS）、读写权限**私有**（保持阻止公共访问开启）、关闭版本控制。
-- **最小权限 RAM 策略**（推荐在阿里云 ECS 上绑定专用**实例 RAM 角色**走 STS 零静态 AK/SK；非 ECS 环境使用独立最小权限 RAM 用户 AK/SK。严禁授予 `oss:DeleteObject` 或使用主账号 AK；`HeadObject` 已包含在 `oss:GetObject` 中）：
+- **最小权限 RAM 策略**（推荐在阿里云 ECS 上绑定专用**实例 RAM 角色**走 STS 零静态 AK/SK；非 ECS 环境使用独立最小权限 RAM 用户 AK/SK。生产对象前缀严禁授予 `oss:DeleteObject` 或使用主账号 AK；`HeadObject` 已包含在 `oss:GetObject` 中。若开启 `PUBLIC_FORK_STAGING_REPOS`，请为 `<prefix>/_staging/` 配置 OSS 生命周期自动过期规则如 14 天，并可按需仅对 `acs:oss:*:*:your-lfs-bucket/lfs/_staging/*` 授予 `oss:DeleteObject` 以支持转正后即时清理）：
   ```json
   {
     "Version": "1",
