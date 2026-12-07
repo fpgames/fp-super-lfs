@@ -188,6 +188,11 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         .as_ref()
         .map(|c| c.repos.len())
         .unwrap_or(0);
+    let auto_rotate_pr_mode = config
+        .auto_rotate
+        .as_ref()
+        .map(|c| c.pr_mode.as_str())
+        .unwrap_or("disabled");
 
     let state = AppState {
         config: Arc::new(config),
@@ -210,6 +215,7 @@ async fn run_server(config: ServerConfig) -> Result<()> {
         public_read_repos = state.config.auth.public_read_repos.len(),
         repo_path_tokens = state.config.auth.repo_path_tokens.len(),
         auto_rotate_repos = auto_rotate_count,
+        auto_rotate_pr_mode,
         allowed_orgs = ?state.config.auth.allowed_orgs,
         "git-lfs-oss server listening"
     );

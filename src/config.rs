@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -80,6 +80,111 @@ pub struct AuthConfig {
     pub repo_path_tokens: Vec<RepoPathToken>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoRotatePrMode {
+    /// Try direct commit first; automatically fall back to opening and merging a PR when
+    /// a branch rejects direct pushes (e.g. rulesets or branch protection requiring PRs).
+    #[default]
+    Auto,
+    /// Always sync `.lfsconfig` via a temporary branch + pull request + merge / auto-merge.
+    Always,
+    /// Legacy behavior: direct commit only, never open pull requests.
+    Never,
+}
+
+impl AutoRotatePrMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" | "pr" => Ok(Self::Always),
+            "never" | "direct" => Ok(Self::Never),
+            other => bail!(
+                "invalid AUTO_ROTATE_PR_MODE '{other}'; expected 'auto', 'always', or 'never'"
+            ),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoRotatePrMergeMethod {
+    #[default]
+    Squash,
+    Merge,
+    Rebase,
+}
+
+impl AutoRotatePrMergeMethod {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "squash" => Ok(Self::Squash),
+            "merge" => Ok(Self::Merge),
+            "rebase" => Ok(Self::Rebase),
+            other => bail!(
+                "invalid AUTO_ROTATE_PR_MERGE_METHOD '{other}'; expected 'squash', 'merge', or 'rebase'"
+            ),
+        }
+    }
+
+    pub fn rest_name(&self) -> &'static str {
+        match self {
+            Self::Squash => "squash",
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    pub fn graphql_name(&self) -> &'static str {
+        match self {
+            Self::Squash => "SQUASH",
+            Self::Merge => "MERGE",
+            Self::Rebase => "REBASE",
+        }
+    }
+}
+
+/// Optional branch allowlist for auto-rotation `.lfsconfig` syncing.
+///
+/// Supports global branch names (`main,release`) and repo-scoped entries
+/// (`owner/repo:main,owner/repo:team/dev`). When a repo has explicit repo-scoped
+/// entries, those take precedence over the global list; when neither applies, all
+/// branches in the repository are synced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoRotateBranchFilter {
+    pub global: Vec<String>,
+    pub per_repo: BTreeMap<String, Vec<String>>,
+}
+
+impl AutoRotateBranchFilter {
+    pub fn is_empty(&self) -> bool {
+        self.global.is_empty() && self.per_repo.is_empty()
+    }
+
+    pub fn branches_for_repo(&self, owner: &str, repo: &str) -> Option<&[String]> {
+        let key = format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        );
+        if let Some(list) = self.per_repo.get(&key) {
+            if !list.is_empty() {
+                return Some(list.as_slice());
+            }
+        }
+        if !self.global.is_empty() {
+            return Some(self.global.as_slice());
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AutoRotateConfig {
     /// Repositories `(owner, repo)` monitored for collaborator removals and auto-rotated.
@@ -88,6 +193,9 @@ pub struct AutoRotateConfig {
     pub state_path: PathBuf,
     pub interval_secs: u64,
     pub grace_secs: u64,
+    pub branches: AutoRotateBranchFilter,
+    pub pr_mode: AutoRotatePrMode,
+    pub pr_merge_method: AutoRotatePrMergeMethod,
 }
 
 #[derive(Debug, Clone)]
@@ -319,12 +427,27 @@ impl ServerConfig {
                     if grace_secs > 3_600 {
                         bail!("AUTO_ROTATE_GRACE_SECS must be between 0 and 3600");
                     }
+                    let branches = match env_opt("AUTO_ROTATE_BRANCHES") {
+                        Some(raw) => parse_auto_rotate_branches(&raw)?,
+                        None => AutoRotateBranchFilter::default(),
+                    };
+                    let pr_mode = match env_opt("AUTO_ROTATE_PR_MODE") {
+                        Some(raw) => AutoRotatePrMode::parse(&raw)?,
+                        None => AutoRotatePrMode::Auto,
+                    };
+                    let pr_merge_method = match env_opt("AUTO_ROTATE_PR_MERGE_METHOD") {
+                        Some(raw) => AutoRotatePrMergeMethod::parse(&raw)?,
+                        None => AutoRotatePrMergeMethod::Squash,
+                    };
                     Some(AutoRotateConfig {
                         repos,
                         github_token,
                         state_path,
                         interval_secs,
                         grace_secs,
+                        branches,
+                        pr_mode,
+                        pr_merge_method,
                     })
                 }
             }
@@ -492,6 +615,61 @@ pub fn parse_repo_path_tokens(raw: &str) -> Result<Vec<RepoPathToken>> {
 
 pub fn parse_owner_repo_list(raw: &str) -> Result<Vec<(String, String)>> {
     parse_owner_repo_list_for(raw, "AUTO_ROTATE_REPOS")
+}
+
+/// Parse `AUTO_ROTATE_BRANCHES` entries of the form:
+/// - `<branch>` (global branch allowlist; may include `/` such as `release/v1`)
+/// - `owner/repo:<branch>` (repo-scoped branch allowlist)
+pub fn parse_auto_rotate_branches(raw: &str) -> Result<AutoRotateBranchFilter> {
+    let mut filter = AutoRotateBranchFilter::default();
+    for (idx, item) in raw.split(',').enumerate() {
+        let entry = item.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((raw_repo, raw_branch)) = entry.split_once(':') {
+            let Some((owner, repo)) = raw_repo.trim().split_once('/') else {
+                bail!(
+                    "invalid AUTO_ROTATE_BRANCHES entry #{} ('{entry}'); expected '<branch>' or 'owner/repo:<branch>'",
+                    idx + 1
+                );
+            };
+            let owner = owner.trim().to_ascii_lowercase();
+            let repo = repo.trim().trim_end_matches(".git").to_ascii_lowercase();
+            let branch = raw_branch.trim().trim_start_matches("refs/heads/");
+            if owner.is_empty() || repo.is_empty() || repo.contains('/') || branch.is_empty() {
+                bail!(
+                    "invalid AUTO_ROTATE_BRANCHES entry #{} ('{entry}'); expected 'owner/repo:<branch>'",
+                    idx + 1
+                );
+            }
+            if branch.contains(':') || branch.chars().any(char::is_whitespace) {
+                bail!(
+                    "invalid branch name '{branch}' in AUTO_ROTATE_BRANCHES entry #{}",
+                    idx + 1
+                );
+            }
+            let list = filter
+                .per_repo
+                .entry(format!("{owner}/{repo}"))
+                .or_default();
+            if !list.iter().any(|b| b == branch) {
+                list.push(branch.to_string());
+            }
+        } else {
+            let branch = entry.trim_start_matches("refs/heads/");
+            if branch.is_empty() || branch.chars().any(char::is_whitespace) {
+                bail!(
+                    "invalid branch name '{entry}' in AUTO_ROTATE_BRANCHES entry #{}",
+                    idx + 1
+                );
+            }
+            if !filter.global.iter().any(|b| b == branch) {
+                filter.global.push(branch.to_string());
+            }
+        }
+    }
+    Ok(filter)
 }
 
 pub fn parse_public_read_repos(raw: &str) -> Result<HashSet<String>> {
@@ -866,5 +1044,62 @@ mod tests {
 
         let conflicting_rotate = vec![("Example-Org".to_string(), "Public-Demo".to_string())];
         assert!(validate_public_read_conflicts(&public, &[], Some(&conflicting_rotate)).is_err());
+    }
+
+    #[test]
+    fn parse_auto_rotate_branches_supports_global_and_per_repo_entries() {
+        let parsed = parse_auto_rotate_branches(
+            "main, release/v1, My-Org/Demo.git:main, my-org/demo:team/feature, main",
+        )
+        .unwrap();
+        assert_eq!(parsed.global, vec!["main", "release/v1"]);
+        assert_eq!(
+            parsed.branches_for_repo("My-Org", "Demo"),
+            Some(&["main".to_string(), "team/feature".to_string()][..])
+        );
+        assert_eq!(
+            parsed.branches_for_repo("other-org", "other-repo"),
+            Some(&["main".to_string(), "release/v1".to_string()][..])
+        );
+
+        let empty = parse_auto_rotate_branches(" , ").unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.branches_for_repo("my-org", "demo"), None);
+
+        assert!(parse_auto_rotate_branches("invalid_repo:main").is_err());
+        assert!(parse_auto_rotate_branches("my-org/demo:").is_err());
+        assert!(parse_auto_rotate_branches("my-org/demo:bad branch").is_err());
+        assert!(parse_auto_rotate_branches("my-org/demo:a:b").is_err());
+    }
+
+    #[test]
+    fn parse_auto_rotate_pr_options_validates_values() {
+        assert_eq!(
+            AutoRotatePrMode::parse("auto").unwrap(),
+            AutoRotatePrMode::Auto
+        );
+        assert_eq!(
+            AutoRotatePrMode::parse("ALWAYS").unwrap(),
+            AutoRotatePrMode::Always
+        );
+        assert_eq!(
+            AutoRotatePrMode::parse("never").unwrap(),
+            AutoRotatePrMode::Never
+        );
+        assert!(AutoRotatePrMode::parse("invalid").is_err());
+
+        assert_eq!(
+            AutoRotatePrMergeMethod::parse("squash").unwrap(),
+            AutoRotatePrMergeMethod::Squash
+        );
+        assert_eq!(
+            AutoRotatePrMergeMethod::parse("merge").unwrap(),
+            AutoRotatePrMergeMethod::Merge
+        );
+        assert_eq!(
+            AutoRotatePrMergeMethod::parse("rebase").unwrap(),
+            AutoRotatePrMergeMethod::Rebase
+        );
+        assert!(AutoRotatePrMergeMethod::parse("fast-forward").is_err());
     }
 }
